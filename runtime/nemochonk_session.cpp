@@ -23,14 +23,19 @@ std::unique_ptr<Session> Session::Create(const Model& model,
       new Session(model, std::move(engine), std::move(st), enable_mtp));
 }
 
-void Session::Reset() {
-  (void)state_->Reset(engine_->stream());
-  (void)hipStreamSynchronize(engine_->stream());
+bool Session::Reset(std::string* error) {
+  const bool reset_ok = state_->Reset(engine_->stream());
+  const bool sync_ok = (hipStreamSynchronize(engine_->stream()) == hipSuccess);
+  if (!reset_ok || !sync_ok) {
+    if (error) *error = "nemochonk: Session::Reset HIP failure";
+    return false;
+  }
   history_.clear();
   last_logits_.clear();
   verify_tokens_.clear();
   verify_logits_.clear();
   verify_start_pos_ = 0;
+  return true;
 }
 
 std::int32_t* Session::BeginRestore(std::uint32_t n_tokens) {

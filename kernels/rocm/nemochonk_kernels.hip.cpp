@@ -431,13 +431,37 @@ __launch_bounds__(256, 2) __global__
   }
   __syncthreads();
 
-  // Pass B: fill remaining slots with elements equal to threshold.
-  for (int j = threadIdx.x; j < valid_kv; j += blockDim.x) {
-    const std::uint32_t key = FloatToOrderedU32(row[j]);
-    if (key == threshold) {
-      const std::uint32_t pos = atomicAdd(&s_out_count, 1u);
+  // Pass B: fill remaining slots deterministically in increasing index order.
+  std::uint32_t out_count = s_out_count;
+  const int wave = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const std::uint32_t lane_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
+  for (int base = 0;
+       base < valid_kv && out_count < static_cast<std::uint32_t>(top_k);
+       base += 256) {
+    const int j = base + static_cast<int>(threadIdx.x);
+    const bool eq =
+        (j < valid_kv) && (FloatToOrderedU32(row[j]) == threshold);
+    const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(eq));
+    const std::uint32_t w_rank = static_cast<std::uint32_t>(__popc(mask & lane_mask));
+    const std::uint32_t w_tot = static_cast<std::uint32_t>(__popc(mask));
+    if (lane == 0) s_hist[wave] = w_tot;
+    __syncthreads();
+
+    std::uint32_t w_off = 0u;
+    std::uint32_t blk_tot = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const std::uint32_t c = s_hist[w];
+      if (w < wave) w_off += c;
+      blk_tot += c;
+    }
+    if (eq) {
+      const std::uint32_t pos = out_count + w_off + w_rank;
       if (pos < static_cast<std::uint32_t>(top_k)) dst[pos] = j;
     }
+    out_count += blk_tot;
+    __syncthreads();
   }
 }
 

@@ -105,11 +105,12 @@ void TestToolsAndMultiTurn() {
 
 void TestToolCallScanner() {
   const auto dialect = ToolDialect();
+  const std::string m(kWireToolCallOpen);
   std::vector<gufo::ext::ScannedToolCall> calls;
   std::vector<std::pair<std::size_t, std::size_t>> spans;
   const std::string text =
-      "Let me check.<|tool_call|>get_weather[ARGS]{\"city\":\"Berlin\",\"unit\":\"C\"}"
-      "<|tool_call|>clock[ARGS]{}";
+      "Let me check." + m + "get_weather[ARGS]{\"city\":\"Berlin\",\"unit\":\"C\"}" +
+      m + "clock[ARGS]{}";
   ScanNemoChonkToolCalls(text, dialect.markers, &calls, &spans, false);
   assert(calls.size() == 2);
   assert(calls[0].valid && calls[0].complete);
@@ -123,11 +124,30 @@ void TestToolCallScanner() {
   // Partial streaming call
   calls.clear();
   spans.clear();
-  ScanNemoChonkToolCalls("<|tool_call|>search[ARGS]{\"q\":\"hel",
+  ScanNemoChonkToolCalls(m + "search[ARGS]{\"q\":\"hel",
                          dialect.markers, &calls, &spans, true);
   assert(calls.size() == 1);
   assert(!calls[0].complete);
   CheckEq(calls[0].name, "search", "tc_partial_name");
+
+  // Malformed call without [ARGS] before a valid call must NOT swallow the valid call!
+  calls.clear();
+  spans.clear();
+  ScanNemoChonkToolCalls(m + "broken" + m + "good[ARGS]{\"x\":1}",
+                         dialect.markers, &calls, &spans, false);
+  assert(calls.size() == 1);
+  assert(calls[0].valid && calls[0].complete);
+  CheckEq(calls[0].name, "good", "tc_recover_after_broken");
+  assert(calls[0].arguments.size() == 1);
+  CheckEq(calls[0].arguments[0].value, "1", "tc_recover_arg");
+
+  // Literal prose mentioning <|tool_call|> or [TOOL_CALLS] must NOT match dialect markers!
+  calls.clear();
+  spans.clear();
+  ScanNemoChonkToolCalls(
+      "Example: <|tool_call|>bash[ARGS]{\"command\":\"x\"} and [TOOL_CALLS]foo[ARGS]{}",
+      dialect.markers, &calls, &spans, false);
+  assert(calls.empty());
 }
 
 void TestStructuredOutput() {
@@ -169,7 +189,8 @@ void TestToolSchemaAndArgumentReplay() {
   std::vector<gufo::ext::ScannedToolCall> calls;
   const auto dialect = ToolDialect();
   ScanNemoChonkToolCalls(
-      R"(<|tool_call|>lookup[ARGS]{"id":9007199254740993,"nested":{"s":"}"}})",
+      std::string(kWireToolCallOpen) +
+          R"(lookup[ARGS]{"id":9007199254740993,"nested":{"s":"}"}})",
       dialect.markers, &calls, nullptr, false);
   assert(calls.size() == 1 && calls.front().valid);
   auto& msg = req.messages.emplace_back(gufo::ext::ChatRole::kAssistant, "");

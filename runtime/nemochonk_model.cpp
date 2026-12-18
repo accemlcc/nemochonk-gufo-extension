@@ -79,6 +79,16 @@ bool ParseConfig(const core::GgufReader& r, Config* cfg, std::string* error) {
       r.GetMetadataUint32("nemochonk.ssm.state_size").value_or(128);
   cfg->ssm_d_inner =
       r.GetMetadataUint32("nemochonk.ssm.inner_size").value_or(1536);
+  if (cfg->d_model == 0 || (cfg->d_model % 32u) != 0 || cfg->vocab_size == 0 ||
+      cfg->context_length < 2 || cfg->n_head == 0 || cfg->head_dim != 256 ||
+      cfg->indexer_n_head == 0 || cfg->indexer_head_size == 0 ||
+      cfg->indexer_head_size > 128 || cfg->indexer_top_k == 0 ||
+      cfg->ssm_conv_kernel < 2 || cfg->ssm_n_group == 0 ||
+      cfg->ssm_d_state == 0 || cfg->ssm_d_inner == 0 ||
+      (cfg->ssm_d_inner % cfg->ssm_n_group) != 0) {
+    if (error) *error = "nemochonk: invalid GGUF model dimensions";
+    return false;
+  }
   cfg->ssm_v_head_dim = cfg->ssm_d_inner / cfg->ssm_n_group;
   cfg->ssm_householder_count = 3;
   cfg->ssm_decay_min =
@@ -101,6 +111,12 @@ bool ParseConfig(const core::GgufReader& r, Config* cfg, std::string* error) {
       r.GetMetadataUint32("nemochonk.expert_shared_count").value_or(1);
   cfg->moe_latent_size =
       r.GetMetadataUint32("nemochonk.moe_latent_size").value_or(768);
+  if (cfg->hc_mult != 3 || cfg->n_expert == 0 || cfg->n_expert > 512 ||
+      cfg->n_expert_used == 0 || cfg->n_expert_used > cfg->n_expert ||
+      cfg->moe_latent_size == 0 || (cfg->moe_latent_size % 32u) != 0) {
+    if (error) *error = "nemochonk: invalid GGUF MoE / HC dimensions";
+    return false;
+  }
   cfg->expert_weights_scale =
       r.GetMetadataFloat32("nemochonk.expert_weights_scale").value_or(3.16f);
   cfg->expert_weights_norm =
@@ -318,13 +334,13 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     }
 
     if (L->is_gdp) {
-      if (!q_dw(p + "attn_q.weight", &L->wq, true) ||
-          !q_dw(p + "attn_k.weight", &L->wk, true) ||
-          !q_dw(p + "attn_v.weight", &L->wv, true) ||
-          !q_dw(p + "attn_output.weight", &L->wo, true) ||
-          !q_dw(p + "attn_gate.weight", &L->wg, true) ||
-          !q_dw(p + "ssm_alpha.weight", &L->ssm_alpha, false) ||
-          !q_dw(p + "ssm_beta.weight", &L->ssm_beta, false) ||
+      if (!q_dw(p + "attn_q.weight", &L->wq, /*allow_q4=*/true) ||
+          !q_dw(p + "attn_k.weight", &L->wk, /*allow_q4=*/true) ||
+          !q_dw(p + "attn_v.weight", &L->wv, /*allow_q4=*/true) ||
+          !q_dw(p + "attn_output.weight", &L->wo, /*allow_q4=*/true) ||
+          !q_dw(p + "attn_gate.weight", &L->wg, /*allow_q4=*/true) ||
+          !q_dw(p + "ssm_alpha.weight", &L->ssm_alpha, /*allow_q4=*/false) ||
+          !q_dw(p + "ssm_beta.weight", &L->ssm_beta, /*allow_q4=*/false) ||
           !q_f32(p + "ssm_conv1d.weight", &L->ssm_conv1d) ||
           !q_f32(p + "ssm_a.weight", &L->ssm_a) ||
           !q_f32(p + "ssm_dt.bias", &L->ssm_dt_b) ||
@@ -332,16 +348,16 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
         return false;
       }
     } else {
-      if (!q_dw(p + "attn_q.weight", &L->wq, false) ||
-          !q_dw(p + "attn_k.weight", &L->wk, false) ||
-          !q_dw(p + "attn_v.weight", &L->wv, false) ||
-          !q_dw(p + "attn_output.weight", &L->wo, false) ||
+      if (!q_dw(p + "attn_q.weight", &L->wq, /*allow_q4=*/false) ||
+          !q_dw(p + "attn_k.weight", &L->wk, /*allow_q4=*/false) ||
+          !q_dw(p + "attn_v.weight", &L->wv, /*allow_q4=*/false) ||
+          !q_dw(p + "attn_output.weight", &L->wo, /*allow_q4=*/false) ||
           !q_f32(p + "indexer.q_norm.weight", &L->idx_q_norm) ||
           !q_f32(p + "indexer.q_norm.bias", &L->idx_q_norm_b) ||
           !q_f32(p + "indexer.k_norm.weight", &L->idx_k_norm) ||
           !q_f32(p + "indexer.k_norm.bias", &L->idx_k_norm_b) ||
-          !q_dw(p + "indexer.attn_q_b.weight", &L->idx_q_b, false) ||
-          !q_dw(p + "indexer.attn_k.weight", &L->idx_k, false) ||
+          !q_dw(p + "indexer.attn_q_b.weight", &L->idx_q_b, /*allow_q4=*/false) ||
+          !q_dw(p + "indexer.attn_k.weight", &L->idx_k, /*allow_q4=*/false) ||
           !q_f32(p + "indexer.proj.weight", &L->idx_proj)) {
         return false;
       }

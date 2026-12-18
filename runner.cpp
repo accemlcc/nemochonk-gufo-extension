@@ -66,7 +66,7 @@ constexpr const char* DenseQuantName(DenseQuantMode mode) noexcept {
 
 std::vector<std::uint8_t> CompatibilityIdentity(
     std::string_view artifact_fingerprint, std::uint32_t max_context,
-    DenseQuantMode dense_quant, std::string_view attention) {
+    DenseQuantMode dense_quant, std::string_view attention, bool use_mtp) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "nemochonk disk cache requires an artifact fingerprint");
@@ -86,6 +86,7 @@ std::vector<std::uint8_t> CompatibilityIdentity(
   if (dense_quant != DenseQuantMode::kBf16) {
     id << "dense_quant=" << DenseQuantName(dense_quant) << '\n';
   }
+  if (!use_mtp) id << "mtp=off\n";
   const std::string s = id.str();
   return {s.begin(), s.end()};
 }
@@ -256,6 +257,16 @@ struct NemoChonkImageContext final : public TextPromptContext {
     out->RebuildCacheIdentity();
     return out;
   }
+
+  [[nodiscard]] std::size_t PrefillStop(std::size_t position,
+                                        bool up) const override {
+    for (const auto& e : entries) {
+      if (e.span.first < position && position < e.span.End()) {
+        return up ? e.span.End() : e.span.first;
+      }
+    }
+    return position;
+  }
 };
 
 class NemoChonkImageSource final : public ImageInputs {
@@ -327,14 +338,22 @@ public:
 
   void Invalidate() noexcept override {
     session_->SetImages(nullptr);
-    (void)adapter_->Invalidate(*slot_);
-    position_ = 0;
+    image_ctx_.reset();
+    const bool ok = adapter_->Invalidate(*slot_);
+    position_ = ok ? 0 : session_->position();
     mtp_streak_ = 0;
   }
 
   [[nodiscard]] Session& session() const { return *session_; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t pos) noexcept { position_ = pos; }
+  [[nodiscard]] const std::shared_ptr<const NemoChonkImageContext>& image_ctx()
+      const noexcept {
+    return image_ctx_;
+  }
+  void set_image_ctx(std::shared_ptr<const NemoChonkImageContext> ctx) {
+    image_ctx_ = std::move(ctx);
+  }
 
   [[nodiscard]] std::uint32_t mtp_streak() const noexcept {
     return mtp_streak_;
@@ -351,6 +370,7 @@ private:
   Session* session_{nullptr};
   cache::Adapter* adapter_{nullptr};
   cache::Slot* slot_{nullptr};
+  std::shared_ptr<const NemoChonkImageContext> image_ctx_;
   std::size_t position_{0};
   std::uint32_t mtp_streak_{0};
 };
@@ -404,7 +424,7 @@ public:
         artifact_fingerprint.empty()
             ? ProcessIdentity(model_.get(), max_context_)
             : CompatibilityIdentity(artifact_fingerprint, max_context_,
-                                    model_->dense_quant(), attention);
+                                    model_->dense_quant(), attention, use_mtp_);
   }
 
   [[nodiscard]] std::string ToolDialectId() const override {
@@ -548,6 +568,7 @@ public:
       std::shared_ptr<const TextPromptContext> context) const override {
     auto& nc = RequireState(state);
     if (context == nullptr) {
+      nc.set_image_ctx(nullptr);
       nc.session().SetImages(nullptr);
       return;
     }
@@ -557,6 +578,7 @@ public:
       throw std::invalid_argument(
           "nemochonk: unsupported prompt context or vision encoder not loaded");
     }
+    nc.set_image_ctx(img_ctx);
     nc.session().SetImages(std::make_shared<NemoChonkImageSource>(
         vision_, vision_cache_, std::move(img_ctx)));
   }
@@ -643,8 +665,19 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("nemochonk prefill has no remaining input");
     }
-    const std::size_t consumed = std::min<std::size_t>(
+    std::size_t end = offset + std::min<std::size_t>(
         {max_input_tokens, prompt.size() - offset, Session::kPrefillMax});
+    if (const auto& img_ctx = nc.image_ctx()) {
+      const std::size_t down = img_ctx->PrefillStop(end, false);
+      if (down != end) {
+        if (down > offset) {
+          end = down;
+        } else {
+          end = std::min(prompt.size(), img_ctx->PrefillStop(end, true));
+        }
+      }
+    }
+    const std::size_t consumed = end - offset;
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
     std::string error;
     if (!nc.session().Prompt(tokens, &error)) {
@@ -797,7 +830,7 @@ public:
 private:
   [[nodiscard]] std::string DecodeToken(std::int32_t token) const {
     if (tool_call_id_ >= 0 && token == tool_call_id_) {
-      return "<|tool_call|>";
+      return std::string(kWireToolCallOpen);
     }
     return model_->tokenizer().Decode(token);
   }

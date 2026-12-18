@@ -98,8 +98,17 @@ void ScanNemoChonkToolCalls(
     if (begin == std::string_view::npos) return;
 
     const std::size_t name_begin = begin + marker_size;
+    std::size_t next_marker = std::string_view::npos;
+    for (const std::string_view marker : markers) {
+      const std::size_t at = text.find(marker, name_begin);
+      if (at < next_marker) next_marker = at;
+    }
     const std::size_t args_tag = text.find(T::kToolArgs, name_begin);
-    if (args_tag == std::string_view::npos) {
+    if (args_tag == std::string_view::npos || args_tag >= next_marker) {
+      if (next_marker != std::string_view::npos) {
+        cursor = next_marker;
+        continue;
+      }
       return;
     }
 

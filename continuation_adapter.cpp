@@ -740,7 +740,10 @@ bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
     if (state.pending) return false;
     resetting = &state;
     state.BeforeRelease();
-    state.session->Reset();
+    if (!state.session->Reset()) {
+      state.failed = true;
+      return false;
+    }
     state.failed = false;
     state.restoring = false;
     state.restore_tokens = nullptr;

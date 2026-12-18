@@ -431,7 +431,7 @@ public:
     images_ = std::move(images);
   }
 
-  void Reset();
+  bool Reset(std::string* error = nullptr);
 
   bool Prompt(std::span<const std::int32_t> tokens, std::string* error);
   bool Step(std::int32_t token, std::string* error);

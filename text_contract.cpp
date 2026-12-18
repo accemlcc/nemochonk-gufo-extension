@@ -7,12 +7,6 @@
 
 namespace gufo::models::nemochonk {
 
-// Gufo's host streaming tool parser requires every dialect marker to contain '<'.
-// NemoChonkTextRunner maps the atomic `[TOOL_CALLS]` control token ID to
-// `<|tool_call|>` in DecodeToken / ConstraintVocabulary so both streaming
-// extraction and grammar constraints work natively against unmodified Gufo.
-inline constexpr std::string_view kWireToolCallOpen = "<|tool_call|>";
-
 const sampling::JsonConstraint::ToolSyntax& ToolGrammarSyntax() {
   using T = NemoChonkTokens;
   static const sampling::JsonConstraint::ToolSyntax syntax{

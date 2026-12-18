@@ -916,6 +916,32 @@ void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
   }
 }
 
+void TestScalarRadixTieBreak() {
+  const int n_scores = 4096;
+  const int top_k = 1024;
+  std::vector<float> scores(n_scores, 1.5f);
+  // Put 10 strictly higher scores near the end, rest all tied at 1.5f.
+  for (int i = 0; i < 10; ++i) scores[n_scores - 1 - i] = 3.0f;
+
+  auto* d_scores = ToDev(scores);
+  auto* d_topk = DevAlloc<std::int32_t>(top_k);
+  assert(LaunchIndexerSelect(d_scores, d_topk, n_scores - 1, 1, top_k, n_scores,
+                             nullptr, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  auto got = FromDev(d_topk, top_k);
+  std::sort(got.begin(), got.end());
+
+  std::vector<std::int32_t> expected;
+  expected.reserve(top_k);
+  for (int i = 0; i < top_k - 10; ++i) expected.push_back(i);
+  for (int i = n_scores - 10; i < n_scores; ++i) expected.push_back(i);
+  assert(got == expected);
+  std::printf("  %-32s PASS (deterministic tie-break)\n", "ScalarRadixTieBreak");
+
+  CHECK_HIP(hipFree(d_scores));
+  CHECK_HIP(hipFree(d_topk));
+}
+
 }  // namespace
 
 int main() {
@@ -934,6 +960,7 @@ int main() {
   TestDenseQuantLinear(blas, rng);
   TestGdp(rng);
   TestIndexerAndMqa(rng);
+  TestScalarRadixTieBreak();
   TestParallelRadix(rng);
   TestQueryKeyTiles(rng);
   TestMxfp4Moe(rng);

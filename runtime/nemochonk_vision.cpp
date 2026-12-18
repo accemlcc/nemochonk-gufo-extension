@@ -138,6 +138,15 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(
   enc->cfg_.std_dev =
       ReadFloat3(*reader, "clip.vision.image_std", enc->cfg_.std_dev);
 
+  if (enc->cfg_.patch_size == 0 || enc->cfg_.spatial_merge_size == 0 ||
+      enc->cfg_.image_size < enc->cfg_.patch_size * enc->cfg_.spatial_merge_size ||
+      enc->cfg_.d_vit == 0 || enc->cfg_.d_ff == 0 || enc->cfg_.n_blocks == 0 ||
+      enc->cfg_.n_heads == 0 || (enc->cfg_.d_vit % enc->cfg_.n_heads) != 0 ||
+      ((enc->cfg_.d_vit / enc->cfg_.n_heads) % 2u) != 0 ||
+      enc->cfg_.d_text == 0) {
+    if (error) *error = "nemochonk vision: invalid mmproj dimensions";
+    return nullptr;
+  }
   if (expected_d_text != 0 && enc->cfg_.d_text != expected_d_text) {
     if (error) *error = "nemochonk vision: mmproj projection_dim mismatch";
     return nullptr;
