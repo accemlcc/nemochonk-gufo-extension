@@ -1,0 +1,8 @@
+build/
+.cache/
+*.o
+*.so
+*.a
+*.hip-amdgcn-*
+result
+result-*

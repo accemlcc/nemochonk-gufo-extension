@@ -1,0 +1,980 @@
+#include "runner.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/gguf_identity.hpp>
+#include <gufo/ext/host.hpp>
+#include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/options.hpp>
+#include <gufo/ext/text.hpp>
+#include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "chat_template.hpp"
+#include "continuation_adapter.hpp"
+#include "runtime/nemochonk_runtime.hpp"
+#include "runtime/nemochonk_vision.hpp"
+#include "text_contract.hpp"
+
+namespace gufo::models::nemochonk {
+namespace {
+
+using namespace gufo::ext;
+
+constexpr std::string_view kStateAbi = "nemochonk-gfx1151-state-v1";
+constexpr std::uint32_t kDefaultContext = 32768;
+constexpr std::size_t kBatchTransferStreams = 8;
+constexpr std::uint32_t kDefaultMtpDrafts = 3;
+
+std::size_t CacheCeilingBytes() {
+  return std::max(HostSnapshotCeilingBytes(), HostSnapshotBudgetBytes());
+}
+
+bool IsSha256Hex(std::string_view value) noexcept {
+  return value.size() == 64 && std::ranges::all_of(value, [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
+
+std::vector<std::uint8_t> CompatibilityIdentity(
+    std::string_view artifact_fingerprint, std::uint32_t max_context) {
+  if (!IsSha256Hex(artifact_fingerprint)) {
+    throw std::invalid_argument(
+        "nemochonk disk cache requires an artifact fingerprint");
+  }
+  std::ostringstream id;
+  id << "schema=gufo-text-continuation-v2\n"
+     << "model_kind=nemochonk\n"
+     << "artifact_id=" << ext::kGgufIdentityScheme << ':'
+     << artifact_fingerprint << '\n'
+     << "tokenizer=tekken-num3-v1\n"
+     << "chat_template=mistral5-nemochonk-v1\n"
+     << "state_abi=" << kStateAbi << '\n'
+     << "payload_layout=nemochonk-rocm-v1-f16-mqa-idx-f32-gdp\n"
+     << "context_tokens=" << max_context << '\n';
+  const std::string s = id.str();
+  return {s.begin(), s.end()};
+}
+
+std::vector<std::uint8_t> ProcessIdentity(const void* model,
+                                          std::uint32_t max_context) {
+  std::ostringstream id;
+  id << "schema=gufo-process-text-continuation-v1\n"
+     << "model_instance=" << model << '\n'
+     << "context_tokens=" << max_context << '\n';
+  const std::string s = id.str();
+  return {s.begin(), s.end()};
+}
+
+std::vector<TextRunnerToken> RunnerTokens(
+    std::span<const std::int32_t> tokens) {
+  std::vector<TextRunnerToken> out;
+  out.reserve(tokens.size());
+  for (const std::int32_t t : tokens) {
+    if (t < 0) throw std::invalid_argument("nemochonk token ID is negative");
+    out.push_back(static_cast<TextRunnerToken>(t));
+  }
+  return out;
+}
+
+std::vector<std::int32_t> EngineTokens(
+    std::span<const TextRunnerToken> tokens) {
+  std::vector<std::int32_t> out;
+  out.reserve(tokens.size());
+  for (const TextRunnerToken t : tokens) {
+    if (t > static_cast<TextRunnerToken>(
+                std::numeric_limits<std::int32_t>::max())) {
+      throw std::invalid_argument("nemochonk token ID exceeds int32 range");
+    }
+    out.push_back(static_cast<std::int32_t>(t));
+  }
+  return out;
+}
+
+std::string HexDigest(const std::array<std::uint8_t, 32>& digest) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (std::size_t i = 0; i < 32; ++i) {
+    out[2 * i] = kHex[digest[i] >> 4];
+    out[2 * i + 1] = kHex[digest[i] & 0x0f];
+  }
+  return out;
+}
+
+class VisionCache {
+public:
+  static constexpr std::size_t kMaxEntries = 8;
+
+  std::shared_ptr<const DeviceVisionRows> GetOrEncode(
+      VisionEncoder& encoder, const std::string& key,
+      const PreprocessedImage& img, std::string* error) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (auto it = map_.find(key); it != map_.end()) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return it->second->second;
+      }
+    }
+    std::shared_ptr<const DeviceVisionRows> encoded;
+    {
+      std::lock_guard<std::mutex> enc_lk(encode_mu_);
+      encoded = encoder.Encode(img, error);
+    }
+    if (!encoded) return nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (auto it = map_.find(key); it != map_.end()) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return it->second->second;
+      }
+      lru_.emplace_front(key, encoded);
+      map_[key] = lru_.begin();
+      while (lru_.size() > kMaxEntries) {
+        map_.erase(lru_.back().first);
+        lru_.pop_back();
+      }
+    }
+    return encoded;
+  }
+
+private:
+  using Entry = std::pair<std::string, std::shared_ptr<const DeviceVisionRows>>;
+  std::mutex mu_;
+  std::mutex encode_mu_;
+  std::list<Entry> lru_;
+  std::unordered_map<std::string, std::list<Entry>::iterator> map_;
+};
+
+struct PreparedImageEntry {
+  ImageSpan span;
+  std::shared_ptr<const PreprocessedImage> pre;
+  std::string digest_hex;
+};
+
+std::vector<std::uint8_t> BuildVisionIdentity(
+    std::string_view vision_id,
+    std::span<const PreparedImageEntry> entries) {
+  std::ostringstream os;
+  os << "vision=pixtral-v1\n"
+     << "mmproj=" << vision_id << '\n';
+  for (const auto& e : entries) {
+    os << "img@" << e.span.first << "+" << e.span.count << "=" << e.digest_hex
+       << '\n';
+  }
+  const std::string s = os.str();
+  return {s.begin(), s.end()};
+}
+
+struct NemoChonkImageContext final : public TextPromptContext {
+  std::string vision_identity;
+  TextRunnerToken placeholder_id{0};
+  std::vector<PreparedImageEntry> entries;
+
+  void RebuildCacheIdentity() {
+    cache_prefixes.clear();
+    if (entries.empty()) {
+      cache_identity.clear();
+      return;
+    }
+    // Tokens before the first image have no vision identity, so pure-text
+    // prefixes before an image still share checkpoints with text requests.
+    cache_prefixes.push_back({entries.front().span.first, {}});
+    for (std::size_t i = 0; i + 1 < entries.size(); ++i) {
+      cache_prefixes.push_back(
+          {entries[i + 1].span.first,
+           BuildVisionIdentity(
+               vision_identity,
+               std::span<const PreparedImageEntry>(entries.data(), i + 1))});
+    }
+    cache_identity = BuildVisionIdentity(vision_identity, entries);
+  }
+
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
+      std::span<const TextRunnerToken> tokens, std::size_t common,
+      std::size_t seam, std::size_t aligned_seam) const override {
+    auto out = std::make_shared<NemoChonkImageContext>();
+    out->vision_identity = vision_identity;
+    out->placeholder_id = placeholder_id;
+    out->entries.reserve(entries.size());
+
+    std::size_t search_from = common;
+    for (const auto& e : entries) {
+      PreparedImageEntry moved = e;
+      if (e.span.End() <= common) {
+        // Before common: unchanged.
+      } else if (e.span.first < common) {
+        return nullptr;  // straddles common
+      } else if (e.span.End() <= seam) {
+        const auto pos = FindPlaceholderRun(tokens, search_from, placeholder_id,
+                                            e.span.count);
+        if (!pos.has_value() || *pos + e.span.count > aligned_seam) {
+          return nullptr;
+        }
+        moved.span.first = *pos;
+        search_from = *pos + e.span.count;
+      } else if (e.span.first < seam) {
+        return nullptr;  // straddles seam
+      } else {
+        moved.span.first = e.span.first - seam + aligned_seam;
+      }
+      out->entries.push_back(std::move(moved));
+    }
+    out->RebuildCacheIdentity();
+    return out;
+  }
+};
+
+class NemoChonkImageSource final : public ImageInputs {
+public:
+  NemoChonkImageSource(std::shared_ptr<VisionEncoder> vision,
+                       std::shared_ptr<VisionCache> cache,
+                       std::shared_ptr<const NemoChonkImageContext> ctx)
+      : vision_(std::move(vision)),
+        cache_(std::move(cache)),
+        ctx_(std::move(ctx)),
+        pinned_(ctx_->entries.size()) {
+    spans_.reserve(ctx_->entries.size());
+    for (const auto& e : ctx_->entries) spans_.push_back(e.span);
+  }
+
+  [[nodiscard]] std::span<const ImageSpan> Spans() const override {
+    return spans_;
+  }
+
+  [[nodiscard]] const float* Embeddings(std::size_t index,
+                                        std::string* error) override {
+    if (index >= ctx_->entries.size()) {
+      if (error) *error = "nemochonk vision: image span index out of range";
+      return nullptr;
+    }
+    if (!pinned_[index]) {
+      const auto& e = ctx_->entries[index];
+      pinned_[index] =
+          cache_->GetOrEncode(*vision_, e.digest_hex, *e.pre, error);
+      if (!pinned_[index]) return nullptr;
+    }
+    return pinned_[index]->d_ptr;
+  }
+
+private:
+  std::shared_ptr<VisionEncoder> vision_;
+  std::shared_ptr<VisionCache> cache_;
+  std::shared_ptr<const NemoChonkImageContext> ctx_;
+  std::vector<ImageSpan> spans_;
+  std::vector<std::shared_ptr<const DeviceVisionRows>> pinned_;
+};
+
+std::optional<std::filesystem::path> DiscoverMmproj(
+    const std::filesystem::path& model_path) {
+  std::error_code ec;
+  const auto dir = model_path.parent_path();
+  if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
+    return std::nullopt;
+  }
+  std::vector<std::filesystem::path> matches;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) break;
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("mmproj", 0) == 0 && name.size() > 5 &&
+        name.compare(name.size() - 5, 5, ".gguf") == 0) {
+      matches.push_back(entry.path());
+    }
+  }
+  if (matches.size() == 1) return matches.front();
+  return std::nullopt;
+}
+
+class NemoChonkRunnerState final : public TextRunnerState {
+public:
+  NemoChonkRunnerState(Session& session, cache::Adapter& adapter,
+                       cache::Slot& slot)
+      : session_(&session), adapter_(&adapter), slot_(&slot) {}
+
+  void Invalidate() noexcept override {
+    session_->SetImages(nullptr);
+    (void)adapter_->Invalidate(*slot_);
+    position_ = 0;
+    mtp_streak_ = 0;
+  }
+
+  [[nodiscard]] Session& session() const { return *session_; }
+  [[nodiscard]] std::size_t position() const noexcept { return position_; }
+  void set_position(std::size_t pos) noexcept { position_ = pos; }
+
+  [[nodiscard]] std::uint32_t mtp_streak() const noexcept {
+    return mtp_streak_;
+  }
+  void ObserveMtp(std::size_t proposed, std::size_t accepted) noexcept {
+    if (proposed > 0 && accepted == proposed) {
+      ++mtp_streak_;
+    } else {
+      mtp_streak_ = 0;
+    }
+  }
+
+private:
+  Session* session_{nullptr};
+  cache::Adapter* adapter_{nullptr};
+  cache::Slot* slot_{nullptr};
+  std::size_t position_{0};
+  std::uint32_t mtp_streak_{0};
+};
+
+NemoChonkRunnerState& RequireState(TextRunnerState& state) {
+  auto* s = dynamic_cast<NemoChonkRunnerState*>(&state);
+  if (s == nullptr) {
+    throw std::logic_error("text runner state is not nemochonk");
+  }
+  return *s;
+}
+
+const NemoChonkRunnerState& RequireState(const TextRunnerState& state) {
+  return RequireState(const_cast<TextRunnerState&>(state));
+}
+
+class NemoChonkTextRunner final : public HipTextModelRunner {
+public:
+  NemoChonkTextRunner(std::shared_ptr<Model> model,
+                      std::shared_ptr<ForwardEngine> engine,
+                      std::shared_ptr<VisionEncoder> vision,
+                      std::string model_name, std::uint32_t max_context,
+                      std::string artifact_fingerprint, std::size_t sessions,
+                      bool use_mtp, std::uint32_t mtp_drafts,
+                      std::string default_reasoning_effort)
+      : model_(std::move(model)),
+        engine_(std::move(engine)),
+        vision_(std::move(vision)),
+        vision_cache_(std::make_shared<VisionCache>()),
+        model_name_(std::move(model_name)),
+        max_context_(max_context),
+        sessions_(sessions),
+        use_mtp_(use_mtp),
+        mtp_drafts_(mtp_drafts),
+        default_reasoning_effort_(std::move(default_reasoning_effort)),
+        eos_id_(model_->tokenizer().eos()),
+        tool_call_id_(model_->tokenizer().Find(NemoChonkTokens::kToolCallOpen)),
+        img_id_(model_->tokenizer().Find(NemoChonkTokens::kImg)),
+        img_end_id_(model_->tokenizer().Find(NemoChonkTokens::kImgEnd)) {
+    component_identity_ =
+        artifact_fingerprint.empty()
+            ? ProcessIdentity(model_.get(), max_context_)
+            : CompatibilityIdentity(artifact_fingerprint, max_context_);
+  }
+
+  [[nodiscard]] std::string ToolDialectId() const override {
+    return std::string(kToolDialectId);
+  }
+
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return {NemoChonkTokens::kThinkOpen,
+            NemoChonkTokens::kThinkClose,
+            {NemoChonkTokens::kThinkClose}};
+  }
+
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t /*ram*/) const override {
+    auto adapter = std::make_unique<ContinuationAdapter>(
+        model_, engine_, max_context_, component_identity_, use_mtp_);
+    return hip::CreateHipComponentCacheResources(
+        std::move(adapter), ledger,
+        {[] { return CacheCeilingBytes(); },
+         [](std::string_view msg) { server::Logger::Warn("cache", msg); },
+         [](std::string_view msg) { server::Logger::Info("cache", msg); },
+         kBatchTransferStreams + sessions_});
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& nc = dynamic_cast<ContinuationAdapter&>(adapter);
+    return std::make_unique<NemoChonkRunnerState>(nc.GetSession(slot), adapter,
+                                                  slot);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    auto& nc = RequireState(state);
+    if (nc.session().position() != position) {
+      throw std::logic_error("nemochonk component state position differs");
+    }
+    nc.set_position(position);
+  }
+
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    return {
+        .model_id = model_name_,
+        .state_abi = std::string(kStateAbi),
+        .max_context = max_context_,
+        .capabilities =
+            TextRunnerCapabilities{
+                .supports_vision = (vision_ != nullptr),
+                .incremental_prefill = true,
+                .final_token_advance_required = false,
+                .incremental_text_is_exact = true,
+                .multi_token_decode = use_mtp_,
+                .batched_multi_token_decode = false,
+                .batched_multi_token_decode_max_width = 1,
+                .prefix_reuse = true,
+                .in_pass_checkpoint = false,
+                .max_in_pass_checkpoints = 0,
+            },
+        .sampling_defaults = SamplingDefaults(),
+        .scheduling = {.pass_tokens = Session::kPrefillMax,
+                       .max_layer_groups = 1,
+                       .max_yield_decode_width = 1},
+    };
+  }
+
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    std::optional<std::size_t> capacity;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+      capacity = free_bytes;
+    }
+    const std::size_t total_weights =
+        model_->weight_bytes() + (vision_ ? vision_->resident_bytes() : 0u);
+    return {
+        .resident_weights_bytes = total_weights,
+        .state_capacity_bytes = capacity,
+        .per_request_state_bytes = std::nullopt,
+        .temporary_scratch_bytes = engine_->scratch_bytes(),
+        .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = CacheCeilingBytes(),
+        .requires_device_runtime_lock = true,
+        .prompt_state_bytes_per_token = std::nullopt,
+        .prompt_admission_budget_bytes = std::nullopt,
+        .prompt_admission_available_bytes = {},
+        .demand_mapped_state_bytes = std::nullopt,
+    };
+  }
+
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
+    return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+  }
+
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        model_->config().vocab_size, [this](std::uint32_t id) {
+          return sampling::ConstraintVocabulary::Piece{
+              DecodeToken(static_cast<std::int32_t>(id)),
+              IsStopToken(static_cast<std::int32_t>(id))};
+        });
+  }
+
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return model_->config().vocab_size;
+  }
+
+  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override {
+    return RunnerTokens(model_->tokenizer().EncodeWithSpecials(text));
+  }
+
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override {
+    auto prepared = PreparePrompt(request);
+    if (!prepared) return std::nullopt;
+    return std::move(prepared->tokens);
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    auto prepared = PreparePrompt(request);
+    if (!prepared) return std::nullopt;
+    return prepared->tokens.size();
+  }
+
+  [[nodiscard]] std::optional<std::string> RenderPrompt(
+      const ChatRequest& request) const override {
+    return RenderChatPrompt(request, default_reasoning_effort_).prompt;
+  }
+
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
+      const ChatRequest& request) const override {
+    return RenderChatPrompt(request, default_reasoning_effort_)
+        .initial_output_state;
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& nc = RequireState(state);
+    if (context == nullptr) {
+      nc.session().SetImages(nullptr);
+      return;
+    }
+    auto img_ctx =
+        std::dynamic_pointer_cast<const NemoChonkImageContext>(context);
+    if (!img_ctx || !vision_) {
+      throw std::invalid_argument(
+          "nemochonk: unsupported prompt context or vision encoder not loaded");
+    }
+    nc.session().SetImages(std::make_shared<NemoChonkImageSource>(
+        vision_, vision_cache_, std::move(img_ctx)));
+  }
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    const auto rendered = RenderChatPrompt(request, default_reasoning_effort_);
+    if (rendered.images.empty()) {
+      auto tokens = RunnerTokens(model_->tokenizer().EncodeWithSpecials(
+          rendered.prompt, rendered.literal_spans, 0));
+      if (tokens.empty()) return std::nullopt;
+      TextPreparedPrompt prepared{std::move(tokens), nullptr};
+      if (rendered.shared_prefix_bytes > 0 &&
+          rendered.shared_prefix_bytes <= rendered.prompt.size()) {
+        prepared.shared_prefix_tokens =
+            model_->tokenizer()
+                .EncodeWithSpecials(
+                    std::string_view(rendered.prompt)
+                        .substr(0, rendered.shared_prefix_bytes),
+                    rendered.literal_spans, 0)
+                .size();
+      }
+      return prepared;
+    }
+
+    if (!vision_) {
+      throw std::invalid_argument(
+          "nemochonk: image input requires mmproj vision weights (--mmproj)");
+    }
+    if (img_id_ < 0 || img_end_id_ < 0) {
+      throw std::runtime_error(
+          "nemochonk: tokenizer missing [IMG] or [IMG_END] control tokens");
+    }
+
+    std::vector<TextRunnerToken> tokens;
+    auto ctx = std::make_shared<NemoChonkImageContext>();
+    ctx->vision_identity = vision_->identity();
+    ctx->placeholder_id = static_cast<TextRunnerToken>(img_id_);
+
+    const std::string_view full(rendered.prompt);
+    std::size_t cursor = 0;
+    std::size_t shared_prefix_tokens = 0;
+    const std::size_t shared_bytes = rendered.shared_prefix_bytes;
+
+    for (const auto& img : rendered.images) {
+      if (img.prompt_offset > cursor) {
+        auto seg = RunnerTokens(model_->tokenizer().EncodeWithSpecials(
+            full.substr(cursor, img.prompt_offset - cursor),
+            rendered.literal_spans, cursor));
+        if (shared_bytes > 0 && shared_prefix_tokens == 0 &&
+            shared_bytes >= cursor && shared_bytes <= img.prompt_offset) {
+          if (shared_bytes == img.prompt_offset) {
+            shared_prefix_tokens = tokens.size() + seg.size();
+          } else {
+            shared_prefix_tokens =
+                tokens.size() +
+                model_->tokenizer()
+                    .EncodeWithSpecials(
+                        full.substr(cursor, shared_bytes - cursor),
+                        rendered.literal_spans, cursor)
+                    .size();
+          }
+        }
+        tokens.insert(tokens.end(), seg.begin(), seg.end());
+      }
+      if (!img.bytes || img.bytes->empty()) {
+        throw std::invalid_argument("nemochonk: empty image payload");
+      }
+      const bool low_detail =
+          (img.detail == ChatMessage::ImageDetail::kLow);
+      auto pre = std::make_shared<PreprocessedImage>(
+          vision_->Preprocess(*img.bytes, low_detail));
+      const std::size_t span_first = tokens.size();
+      tokens.insert(tokens.end(), pre->token_count,
+                    static_cast<TextRunnerToken>(img_id_));
+      tokens.push_back(static_cast<TextRunnerToken>(img_end_id_));
+      ctx->entries.push_back({.span = {span_first, pre->token_count},
+                              .pre = pre,
+                              .digest_hex = HexDigest(pre->digest)});
+      cursor = img.prompt_offset + NemoChonkTokens::kImg.size();
+    }
+    if (cursor < full.size()) {
+      auto tail = RunnerTokens(model_->tokenizer().EncodeWithSpecials(
+          full.substr(cursor), rendered.literal_spans, cursor));
+      tokens.insert(tokens.end(), tail.begin(), tail.end());
+    }
+    if (tokens.empty()) return std::nullopt;
+    ctx->RebuildCacheIdentity();
+
+    TextPreparedPrompt prepared{std::move(tokens), std::move(ctx)};
+    prepared.shared_prefix_tokens = shared_prefix_tokens;
+    return prepared;
+  }
+
+  [[nodiscard]] std::string Decode(
+      std::span<const TextRunnerToken> tokens) const override {
+    std::string text;
+    for (const std::int32_t t : EngineTokens(tokens)) text += DecodeToken(t);
+    return text;
+  }
+
+  void PreparePrefixReuse(TextRunnerState& state,
+                          std::span<const TextRunnerToken> prefix)
+      const override {
+    auto& nc = RequireState(state);
+    if (nc.position() != prefix.size()) {
+      throw std::logic_error(
+          "nemochonk reused prefix does not match checkpoint");
+    }
+  }
+
+  [[nodiscard]] TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    auto& nc = RequireState(state);
+    if (offset != nc.position() || offset != nc.session().position()) {
+      throw std::logic_error(
+          "nemochonk prefill offset does not match retained state");
+    }
+    if (offset >= prompt.size()) {
+      throw std::logic_error("nemochonk prefill has no remaining input");
+    }
+    const std::size_t consumed = std::min<std::size_t>(
+        {max_input_tokens, prompt.size() - offset, Session::kPrefillMax});
+    const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
+    std::string error;
+    if (!nc.session().Prompt(tokens, &error)) {
+      throw std::runtime_error("nemochonk prefill failed: " + error);
+    }
+    nc.set_position(offset + consumed);
+    return {.consumed_tokens = consumed,
+            .decode_ready = (offset + consumed == prompt.size())};
+  }
+
+  [[nodiscard]] TextDecodeSelection SelectNext(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& nc = RequireState(state);
+    if (nc.position() >= max_context_) return Stop();
+    return Select(nc, sampler);
+  }
+
+  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& nc = RequireState(state);
+    if (nc.position() >= max_context_) return Stop();
+    return Select(nc, sampler);
+  }
+
+  void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    auto& nc = RequireState(state);
+    const std::int32_t tok = EngineTokens(std::span(&token, 1)).front();
+    std::string error;
+    if (!nc.session().Step(tok, &error)) {
+      throw std::runtime_error("nemochonk decode failed: " + error);
+    }
+    nc.set_position(nc.session().position());
+  }
+
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    auto& nc = RequireState(state);
+    Session& session = nc.session();
+    TextDecodeStep step;
+    if (max_tokens == 0) return step;
+    if (nc.position() >= max_context_) {
+      step.stop = true;
+      return step;
+    }
+
+    sampling::SamplerState work = sampler;
+    TextDecodeSelection anchor = Select(nc, work);
+    const std::size_t room = std::min<std::size_t>(
+        {max_tokens - 1, max_context_ - nc.position() - 1,
+         Session::kVerifyMax - 1});
+
+    std::vector<std::int32_t> proposals;
+    if (!anchor.stop && room > 0 && use_mtp_ && mtp_drafts_ > 0 &&
+        model_->has_mtp()) {
+      std::string error;
+      const std::uint32_t want =
+          static_cast<std::uint32_t>(std::min<std::size_t>(mtp_drafts_, room));
+      if (!session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
+                            &proposals, &error, 0.50f)) {
+        throw std::runtime_error("nemochonk MTP draft failed: " + error);
+      }
+    }
+
+    if (anchor.stop || proposals.empty()) {
+      step.stop = anchor.stop;
+      if (anchor.stop) {
+        step.terminal_logprobs = std::move(anchor.logprobs);
+      } else {
+        const auto tok = static_cast<std::int32_t>(anchor.token);
+        step.selections.push_back(std::move(anchor));
+        std::string error;
+        if (!session.Step(tok, &error)) {
+          throw std::runtime_error("nemochonk decode failed: " + error);
+        }
+        nc.set_position(session.position());
+      }
+      sampler.CopyDrawStateFrom(work);
+      return step;
+    }
+
+    const auto anchor_tok = static_cast<std::int32_t>(anchor.token);
+    work.Accept(anchor.token);
+    step.selections.push_back(std::move(anchor));
+
+    std::vector<std::int32_t> verify_tokens;
+    verify_tokens.reserve(1 + proposals.size());
+    verify_tokens.push_back(anchor_tok);
+    verify_tokens.insert(verify_tokens.end(), proposals.begin(),
+                         proposals.end());
+
+    std::string error;
+    if (!session.VerifyTokens(verify_tokens, &error)) {
+      throw std::runtime_error("nemochonk verify failed: " + error);
+    }
+
+    std::uint32_t kept = 1;
+    for (std::uint32_t i = 0; i < proposals.size(); ++i) {
+      const auto logits = session.PassLogits(i);
+      const auto token = static_cast<std::int32_t>(work.Sample(logits));
+      if (token != proposals[i]) {
+        work.DeferSample(static_cast<sampling::TokenId>(token));
+        break;
+      }
+      auto logprobs = sampling::CollectLogprobs(
+          logits, static_cast<TextRunnerToken>(token),
+          sampler.config().logprobs);
+      if (nc.stop_at_eos() && IsStopToken(token)) {
+        step.stop = true;
+        step.terminal_logprobs = std::move(logprobs);
+        break;
+      }
+      work.Accept(static_cast<sampling::TokenId>(token));
+      ++kept;
+      step.selections.push_back({.stop = false,
+                                 .token = static_cast<TextRunnerToken>(token),
+                                 .piece = DecodeToken(token),
+                                 .logprobs = std::move(logprobs)});
+    }
+
+    if (!session.Keep(kept, &error)) {
+      throw std::runtime_error("nemochonk Keep failed: " + error);
+    }
+    nc.set_position(session.position());
+    nc.ObserveMtp(proposals.size(), kept - 1);
+    sampler.CopyDrawStateFrom(work);
+    step.draft_rounds = 1;
+    step.draft_tokens = proposals.size();
+    step.draft_accepted_tokens = kept - 1;
+    return step;
+  }
+
+  [[nodiscard]] std::size_t CheckpointPosition(
+      const TextRunnerState& state) const override {
+    return RequireState(state).position();
+  }
+
+private:
+  [[nodiscard]] std::string DecodeToken(std::int32_t token) const {
+    if (tool_call_id_ >= 0 && token == tool_call_id_) {
+      return "<|tool_call|>";
+    }
+    return model_->tokenizer().Decode(token);
+  }
+  [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept {
+    return token == eos_id_;
+  }
+  static TextDecodeSelection Stop() {
+    TextDecodeSelection s;
+    s.stop = true;
+    return s;
+  }
+  TextDecodeSelection Select(NemoChonkRunnerState& nc,
+                             sampling::SamplerState& sampler) const {
+    const auto& logits = nc.session().LastLogits();
+    if (logits.size() != model_->config().vocab_size) {
+      throw std::runtime_error("nemochonk token selection has no logits");
+    }
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    const bool stop = nc.stop_at_eos() && IsStopToken(token);
+    return {.stop = stop,
+            .token = static_cast<TextRunnerToken>(token),
+            .piece = stop ? std::string{} : DecodeToken(token),
+            .logprobs = sampling::CollectLogprobs(
+                logits, static_cast<TextRunnerToken>(token),
+                sampler.config().logprobs)};
+  }
+
+  std::shared_ptr<Model> model_;
+  std::shared_ptr<ForwardEngine> engine_;
+  std::shared_ptr<VisionEncoder> vision_;
+  std::shared_ptr<VisionCache> vision_cache_;
+  std::string model_name_;
+  std::uint32_t max_context_;
+  std::size_t sessions_;
+  bool use_mtp_;
+  std::uint32_t mtp_drafts_;
+  std::string default_reasoning_effort_;
+  std::int32_t eos_id_;
+  std::int32_t tool_call_id_{-1};
+  std::int32_t img_id_{-1};
+  std::int32_t img_end_id_{-1};
+  cache::Identity component_identity_;
+};
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  const auto set_error = [&](std::string msg) {
+    if (error != nullptr) *error = std::move(msg);
+  };
+  if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled &&
+      options.speculative.backend != ext::TextSpeculativeBackend::kMtp) {
+    set_error(
+        "nemochonk uses its embedded MTP layer (blk.40): pass --speculative "
+        "mtp");
+    return nullptr;
+  }
+  if (options.session_count == 0) {
+    set_error("HTTP session count must be at least one");
+    return nullptr;
+  }
+
+  std::int64_t mtp_drafts_opt = kDefaultMtpDrafts;
+  if (const auto* val = ext::FindOption<std::int64_t>(
+          options.provider_options, "--mtp-drafts")) {
+    mtp_drafts_opt = *val;
+  }
+  if (mtp_drafts_opt < 1 ||
+      mtp_drafts_opt >= static_cast<std::int64_t>(Session::kVerifyMax)) {
+    set_error("--mtp-drafts must be 1 to 7");
+    return nullptr;
+  }
+
+  std::string effort_opt = "high";
+  if (const auto* val = ext::FindOption<std::string>(options.provider_options,
+                                                     "--reasoning-effort")) {
+    if (*val != "low" && *val != "high" && *val != "max") {
+      set_error("--reasoning-effort must be low, high, or max");
+      return nullptr;
+    }
+    effort_opt = *val;
+  }
+
+  std::shared_ptr<const core::GgufReader> reader = options.reader;
+  if (!reader) {
+    std::string open_err;
+    core::GgufOpenOptions opts{};
+    opts.allow_unsized_tensors = true;
+    auto owner = core::GgufReader::OpenFile(options.model_path, &open_err, opts);
+    if (!owner) {
+      set_error("Failed to open GGUF: " + open_err);
+      return nullptr;
+    }
+    reader = std::shared_ptr<const core::GgufReader>(std::move(owner));
+  }
+
+  std::string load_err;
+  auto loaded = Model::Load(options.model_path, &load_err);
+  if (!loaded) {
+    set_error("Failed to load nemochonk: " + load_err);
+    return nullptr;
+  }
+  std::shared_ptr<Model> model(std::move(loaded));
+
+  const bool use_mtp =
+      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
+  if (use_mtp && !model->has_mtp()) {
+    set_error(
+        "nemochonk: --speculative mtp requested, but GGUF has no blk.40 MTP "
+        "weights");
+    return nullptr;
+  }
+
+  std::uint32_t max_context = options.max_context;
+  if (max_context == 0) {
+    max_context = std::min<std::uint32_t>(model->config().context_length,
+                                          kDefaultContext);
+  }
+  if (max_context < 2 || max_context > model->config().context_length) {
+    set_error("nemochonk context out of range");
+    return nullptr;
+  }
+
+  auto engine_unique = ForwardEngine::Create(*model, max_context, &load_err);
+  if (!engine_unique) {
+    set_error("Failed to initialize nemochonk engine: " + load_err);
+    return nullptr;
+  }
+  std::shared_ptr<ForwardEngine> engine(std::move(engine_unique));
+
+  std::shared_ptr<VisionEncoder> vision;
+  if (!options.vision_model_path.empty()) {
+    std::string vis_err;
+    auto enc = VisionEncoder::Load(options.vision_model_path,
+                                   model->config().d_model, &vis_err);
+    if (!enc) {
+      set_error("Failed to load nemochonk mmproj: " + vis_err);
+      return nullptr;
+    }
+    vision = std::shared_ptr<VisionEncoder>(std::move(enc));
+  } else if (auto auto_mmproj = DiscoverMmproj(options.model_path)) {
+    std::string vis_err;
+    auto enc =
+        VisionEncoder::Load(*auto_mmproj, model->config().d_model, &vis_err);
+    if (enc) {
+      vision = std::shared_ptr<VisionEncoder>(std::move(enc));
+    } else {
+      server::Logger::Warn("loader", "event=nemochonk_mmproj_skipped path=" +
+                                         auto_mmproj->string() +
+                                         " reason=" + vis_err);
+    }
+  }
+
+  std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
+  try {
+    if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
+      model_fingerprint = core::GgufIdentityHex(*reader);
+    }
+    const std::string name(
+        reader->GetMetadataString("general.name")
+            .value_or("NemoChonk-Nano-95B-A7B-Preview"));
+    server::Logger::Info(
+        "loader", "event=nemochonk_loaded resident_bytes=" +
+                      std::to_string(model->weight_bytes() +
+                                     (vision ? vision->resident_bytes() : 0u)) +
+                      " context=" + std::to_string(max_context) +
+                      " mtp=" + (use_mtp ? "on" : "off") +
+                      " mtp_drafts=" +
+                      std::to_string(use_mtp ? mtp_drafts_opt : 0) +
+                      " vision=" + (vision ? "on" : "off") +
+                      " vision_bytes=" +
+                      std::to_string(vision ? vision->resident_bytes() : 0u));
+    return std::make_shared<NemoChonkTextRunner>(
+        std::move(model), std::move(engine), std::move(vision), name,
+        max_context, std::move(model_fingerprint), options.session_count,
+        use_mtp, static_cast<std::uint32_t>(mtp_drafts_opt),
+        std::move(effort_opt));
+  } catch (const std::exception& e) {
+    set_error(std::string("nemochonk runner init failed: ") + e.what());
+    return nullptr;
+  }
+}
+
+}  // namespace gufo::models::nemochonk

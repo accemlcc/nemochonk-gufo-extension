@@ -1,0 +1,359 @@
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "chat_template.hpp"
+#include "runtime/nemochonk_runtime.hpp"
+
+using namespace gufo::models::nemochonk;
+
+int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  if (argc < 2) {
+    std::fprintf(stderr,
+                 "Usage: %s <model.gguf> [prompt] [max_new_tokens=64]\n",
+                 argv[0]);
+    return 2;
+  }
+  const std::string model_path = argv[1];
+  const bool bench_mode = (argc >= 3 && std::string(argv[2]) == "--bench");
+  const bool profile_mode = (argc >= 3 && std::string(argv[2]) == "--profile");
+  const std::string user_prompt =
+      (!bench_mode && !profile_mode && argc >= 3)
+          ? argv[2]
+          : "Write a complete, well-commented C++20 implementation of an LRU cache using std::list and std::unordered_map with get, put, and erase methods.";
+  const int max_new = argc >= 4 ? std::atoi(argv[3]) : (bench_mode ? 128 : 64);
+
+  std::string err;
+  const auto t0 = std::chrono::steady_clock::now();
+  auto model = Model::Load(model_path, &err);
+  if (!model) {
+    std::fprintf(stderr, "Model::Load failed: %s\n", err.c_str());
+    return 1;
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  std::printf("Loaded %s (%.2f GiB) in %.2f s | layers=%u (GDP=%u MQA=%u) mtp=%d\n",
+              model_path.c_str(),
+              double(model->weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
+              std::chrono::duration<double>(t1 - t0).count(),
+              model->config().n_layer, model->config().n_gdp_layers,
+              model->config().n_mqa_layers, model->has_mtp() ? 1 : 0);
+
+  auto engine = std::shared_ptr<ForwardEngine>(
+      ForwardEngine::Create(*model, 4096, &err));
+  if (!engine) {
+    std::fprintf(stderr, "ForwardEngine::Create failed: %s\n", err.c_str());
+    return 1;
+  }
+
+  auto argmax = [](std::span<const float> v) -> std::int32_t {
+    return static_cast<std::int32_t>(
+        std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+  };
+
+  if (profile_mode) {
+    auto state = SessionState::Create(*model, 4096, &err);
+    std::vector<float> logits;
+    auto dump = [](const char* label, const ProfileBreakdown& p, int iters) {
+      double tot = p.hc_norm_ms + p.gdp_gemm_ms + p.gdp_conv_rec_ms +
+                   p.mqa_attn_ms + p.dense_ffn_ms + p.moe_router_shared_ms +
+                   p.moe_mxfp4_ms + p.lm_head_ms;
+      std::printf(
+          "\n=== PROFILE %s (avg over %d runs, sum=%.2f ms) ===\n"
+          "  hc_norm          : %7.2f ms (%5.1f%%)\n"
+          "  gdp_gemm (32L)   : %7.2f ms (%5.1f%%)\n"
+          "  gdp_conv+rec(32L): %7.2f ms (%5.1f%%)\n"
+          "  mqa+idx (8L)     : %7.2f ms (%5.1f%%)\n"
+          "  dense_ffn (4L)   : %7.2f ms (%5.1f%%)\n"
+          "  moe_rtr+sh (28L) : %7.2f ms (%5.1f%%)\n"
+          "  moe_mxfp4 (28L)  : %7.2f ms (%5.1f%%)\n"
+          "  lm_head (262k)   : %7.2f ms (%5.1f%%)\n",
+          label, iters, tot / iters,
+          p.hc_norm_ms / iters, 100.0 * p.hc_norm_ms / tot,
+          p.gdp_gemm_ms / iters, 100.0 * p.gdp_gemm_ms / tot,
+          p.gdp_conv_rec_ms / iters, 100.0 * p.gdp_conv_rec_ms / tot,
+          p.mqa_attn_ms / iters, 100.0 * p.mqa_attn_ms / tot,
+          p.dense_ffn_ms / iters, 100.0 * p.dense_ffn_ms / tot,
+          p.moe_router_shared_ms / iters, 100.0 * p.moe_router_shared_ms / tot,
+          p.moe_mxfp4_ms / iters, 100.0 * p.moe_mxfp4_ms / tot,
+          p.lm_head_ms / iters, 100.0 * p.lm_head_ms / tot);
+    };
+
+    // Warmup
+    std::vector<std::int32_t> wtok(16, 1000);
+    wtok[0] = model->tokenizer().bos();
+    (void)engine->ForwardTrunk(state.get(), wtok, false, &logits, nullptr, &err);
+
+    // 1. pp512 (1 warmup to populate hipBLASLt plan cache, then profiled!)
+    std::vector<std::int32_t> pp512(512, 1000);
+    pp512[0] = model->tokenizer().bos();
+    for (int i = 1; i < 512; ++i) pp512[i] = 1000 + (i * 73) % 20000;
+    (void)state->Reset(engine->stream());
+    (void)engine->ForwardTrunk(state.get(), pp512, false, &logits, nullptr, &err);
+    (void)state->Reset(engine->stream());
+    ProfileBreakdown p_pp;
+    engine->SetProfileBreakdown(&p_pp);
+    (void)engine->ForwardTrunk(state.get(), pp512, false, &logits, nullptr, &err);
+    dump("pp512 (warm)", p_pp, 1);
+
+    // 2. tg N=1 (avg of 10)
+    ProfileBreakdown p_tg1;
+    engine->SetProfileBreakdown(&p_tg1);
+    for (int i = 0; i < 10; ++i) {
+      std::int32_t t1[1] = {1200 + i};
+      (void)engine->ForwardTrunk(state.get(), t1, false, &logits, nullptr, &err);
+    }
+    dump("tg N=1", p_tg1, 10);
+
+    // 3. verify N=4 (avg of 5)
+    ProfileBreakdown p_ver4;
+    engine->SetProfileBreakdown(&p_ver4);
+    for (int i = 0; i < 5; ++i) {
+      std::int32_t t4[4] = {1300 + i, 1400 + i, 1500 + i, 1600 + i};
+      (void)engine->ForwardTrunk(state.get(), t4, true, &logits, nullptr, &err, true);
+    }
+    dump("verify N=4 (all_logits+record_gdp)", p_ver4, 5);
+    engine->SetProfileBreakdown(nullptr);
+    return 0;
+  }
+
+  if (bench_mode) {
+    gufo::ext::ChatRequest req;
+    req.messages.emplace_back(gufo::ext::ChatRole::kUser, user_prompt);
+    req.reasoning.enabled = false;
+    const auto rendered = RenderChatPrompt(req);
+    const auto prompt_toks = model->tokenizer().EncodeWithSpecials(rendered.prompt);
+    const auto eos = model->tokenizer().eos();
+
+    auto sess = Session::Create(*model, engine, 4096, true, &err);
+    if (!sess) {
+      std::fprintf(stderr, "Session::Create failed: %s\n", err.c_str());
+      return 1;
+    }
+
+    // 1. Prefill 512 tokens benchmark (1 warmup to auto-tune hipBLASLt shapes, then timed!)
+    std::vector<std::int32_t> pp512(512, 1000);
+    pp512[0] = model->tokenizer().bos();
+    for (int i = 1; i < 512; ++i) pp512[i] = 1000 + (i * 73) % 20000;
+    sess->Reset();
+    if (!sess->Prompt(pp512, &err)) {
+      std::fprintf(stderr, "pp512 warmup failed: %s\n", err.c_str());
+      return 1;
+    }
+    sess->Reset();
+    auto p0 = std::chrono::steady_clock::now();
+    if (!sess->Prompt(pp512, &err)) {
+      std::fprintf(stderr, "pp512 failed: %s\n", err.c_str());
+      return 1;
+    }
+    double pp512_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - p0)
+                          .count();
+    std::printf("[BENCH] pp512 (with MTP sync): %.1f ms (%.1f tok/s)\n",
+                pp512_ms, 512000.0 / pp512_ms);
+
+    // Also measure pure trunk pp512 (no MTP sync)
+    auto sess_nomtp = Session::Create(*model, engine, 4096, false, &err);
+    sess_nomtp->Reset();
+    auto p0n = std::chrono::steady_clock::now();
+    if (!sess_nomtp->Prompt(pp512, &err)) {
+      std::fprintf(stderr, "pp512 nomtp failed: %s\n", err.c_str());
+      return 1;
+    }
+    double pp512_nomtp_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - p0n)
+                                .count();
+    std::printf("[BENCH] pp512 (trunk only):    %.1f ms (%.1f tok/s)\n",
+                pp512_nomtp_ms, 512000.0 / pp512_nomtp_ms);
+
+    // 1b. Prefill 1024 tokens benchmark (shows 1024-chunk MXFP4 weight reuse!)
+    std::vector<std::int32_t> pp1024(1024, 1000);
+    pp1024[0] = model->tokenizer().bos();
+    for (int i = 1; i < 1024; ++i) pp1024[i] = 1000 + (i * 73) % 20000;
+    sess->Reset();
+    if (!sess->Prompt(pp1024, &err)) {
+      std::fprintf(stderr, "pp1024 warmup failed: %s\n", err.c_str());
+      return 1;
+    }
+    sess->Reset();
+    auto p10 = std::chrono::steady_clock::now();
+    if (!sess->Prompt(pp1024, &err)) {
+      std::fprintf(stderr, "pp1024 failed: %s\n", err.c_str());
+      return 1;
+    }
+    double pp1024_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - p10)
+                           .count();
+    std::printf("[BENCH] pp1024 (with MTP sync): %.1f ms (%.1f tok/s)\n",
+                pp1024_ms, 1024000.0 / pp1024_ms);
+
+    // 2. Baseline serial decode (no MTP)
+    sess_nomtp->Reset();
+    (void)sess_nomtp->Prompt(prompt_toks, &err);
+    std::vector<std::int32_t> ref_out;
+    auto b0 = std::chrono::steady_clock::now();
+    std::int32_t tok = argmax(sess_nomtp->LastLogits());
+    for (int i = 0; i < max_new; ++i) {
+      if (tok == eos) break;
+      ref_out.push_back(tok);
+      if (!sess_nomtp->Step(tok, &err)) return 1;
+      tok = argmax(sess_nomtp->LastLogits());
+    }
+    double base_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - b0)
+                         .count();
+    std::printf("[BENCH] no-MTP: %zu toks in %.1f ms -> %.2f tok/s (%.2f ms/tok)\n",
+                ref_out.size(), base_ms, ref_out.size() * 1000.0 / base_ms,
+                base_ms / std::max<std::size_t>(1, ref_out.size()));
+
+    // 3. Sweep MTP drafts & conf_floor with per-phase timing breakdown!
+    struct Cfg { std::uint32_t drafts; float conf; };
+    const Cfg cfgs[] = {
+        {1, 0.0f}, {2, 0.0f}, {2, 0.50f}, {3, 0.0f},
+        {3, 0.50f}, {3, 0.65f}, {4, 0.50f}, {4, 0.65f},
+    };
+    for (const auto& c : cfgs) {
+      sess->Reset();
+      (void)sess->Prompt(prompt_toks, &err);
+      std::vector<std::int32_t> out;
+      std::size_t rounds = 0, drafted = 0, accepted = 0;
+      double ms_draft = 0, ms_verify = 0, ms_keep = 0;
+      auto m0 = std::chrono::steady_clock::now();
+      while (static_cast<int>(out.size()) < max_new) {
+        std::int32_t anchor = argmax(sess->LastLogits());
+        if (anchor == eos) break;
+        out.push_back(anchor);
+        if (static_cast<int>(out.size()) >= max_new) break;
+        const std::uint32_t room = static_cast<std::uint32_t>(
+            std::min<int>(c.drafts, max_new - static_cast<int>(out.size())));
+        std::vector<std::int32_t> props;
+        auto td0 = std::chrono::steady_clock::now();
+        if (!sess->DraftMtp(anchor, room, &props, &err, c.conf)) {
+          std::fprintf(stderr, "DraftMtp err: %s\n", err.c_str());
+          return 1;
+        }
+        ms_draft += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - td0)
+                        .count();
+        if (props.empty()) {
+          if (!sess->Step(anchor, &err)) return 1;
+          continue;
+        }
+        std::vector<std::int32_t> vt;
+        vt.reserve(1 + props.size());
+        vt.push_back(anchor);
+        vt.insert(vt.end(), props.begin(), props.end());
+        auto tv0 = std::chrono::steady_clock::now();
+        if (!sess->VerifyTokens(vt, &err)) {
+          std::fprintf(stderr, "Verify err: %s\n", err.c_str());
+          return 1;
+        }
+        ms_verify += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - tv0)
+                         .count();
+        std::uint32_t kept = 1;
+        bool hit_eos = false;
+        for (std::uint32_t i = 0; i < props.size(); ++i) {
+          std::int32_t t = argmax(sess->PassLogits(i));
+          if (t != props[i]) break;
+          if (t == eos) {
+            hit_eos = true;
+            break;
+          }
+          out.push_back(t);
+          ++kept;
+        }
+        auto tk0 = std::chrono::steady_clock::now();
+        if (!sess->Keep(kept, &err)) {
+          std::fprintf(stderr, "Keep err: %s\n", err.c_str());
+          return 1;
+        }
+        ms_keep += std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - tk0)
+                       .count();
+        ++rounds;
+        drafted += props.size();
+        accepted += (kept - 1);
+        if (hit_eos) break;
+      }
+      double tot_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - m0)
+                          .count();
+      int first_diff = -1;
+      for (std::size_t i = 0; i < std::min(out.size(), ref_out.size()); ++i) {
+        if (out[i] != ref_out[i]) {
+          first_diff = static_cast<int>(i);
+          break;
+        }
+      }
+      const bool exact = (out == ref_out);
+      std::printf(
+          "[BENCH] MTP d=%u cf=%.2f: %3zu toks in %6.1f ms -> %5.2f tok/s | "
+          "rnd=%2zu dr=%3zu acc=%3zu (%4.1f%%) tok/r=%.2f | "
+          "draft=%4.1f ver=%4.1f keep=%4.1f ms/rnd | exact=%d (diff@%d)\n",
+          c.drafts, c.conf, out.size(), tot_ms, out.size() * 1000.0 / tot_ms,
+          rounds, drafted, accepted, 100.0 * accepted / std::max<std::size_t>(1, drafted),
+          double(out.size()) / std::max<std::size_t>(1, rounds),
+          ms_draft / std::max<std::size_t>(1, rounds),
+          ms_verify / std::max<std::size_t>(1, rounds),
+          ms_keep / std::max<std::size_t>(1, rounds), exact ? 1 : 0, first_diff);
+    }
+    return 0;
+  }
+
+  auto state = SessionState::Create(*model, 4096, &err);
+  if (!state) {
+    std::fprintf(stderr, "SessionState::Create failed: %s\n", err.c_str());
+    return 1;
+  }
+
+  gufo::ext::ChatRequest req;
+  req.messages.emplace_back(gufo::ext::ChatRole::kUser, user_prompt);
+  req.reasoning.enabled = false;
+  const auto rendered = RenderChatPrompt(req);
+  auto tokens = model->tokenizer().EncodeWithSpecials(rendered.prompt);
+  std::printf("Prompt (%zu tokens): %s\n", tokens.size(),
+              rendered.prompt.c_str());
+
+  std::vector<float> logits;
+  const auto tp0 = std::chrono::steady_clock::now();
+  if (!engine->ForwardTrunk(state.get(), tokens, false, &logits, nullptr,
+                            &err)) {
+    std::fprintf(stderr, "Prefill failed: %s\n", err.c_str());
+    return 1;
+  }
+  const auto tp1 = std::chrono::steady_clock::now();
+  const double pp_s = std::chrono::duration<double>(tp1 - tp0).count();
+  std::printf("Prefill %zu tokens in %.1f ms (%.1f tok/s)\n", tokens.size(),
+              pp_s * 1000.0, tokens.size() / pp_s);
+
+  std::int32_t next_tok = argmax(logits);
+  std::printf("Output: ");
+  std::fflush(stdout);
+
+  const auto td0 = std::chrono::steady_clock::now();
+  int generated = 0;
+  for (int i = 0; i < max_new; ++i) {
+    if (next_tok == model->tokenizer().eos()) break;
+    std::printf("%s", model->tokenizer().Decode(next_tok).c_str());
+    std::fflush(stdout);
+    ++generated;
+
+    std::int32_t one[1] = {next_tok};
+    if (!engine->ForwardTrunk(state.get(), one, false, &logits, nullptr,
+                              &err)) {
+      std::fprintf(stderr, "\nDecode failed: %s\n", err.c_str());
+      return 1;
+    }
+    next_tok = argmax(logits);
+  }
+  const auto td1 = std::chrono::steady_clock::now();
+  const double dec_s = std::chrono::duration<double>(td1 - td0).count();
+  std::printf("\nDecode %d tokens in %.2f s (%.2f tok/s)\n", generated, dec_s,
+              generated > 0 ? generated / dec_s : 0.0);
+  return 0;
+}

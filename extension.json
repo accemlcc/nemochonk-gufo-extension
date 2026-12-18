@@ -1,0 +1,110 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.111",
+  "entry": "nemochonk_register",
+  "registration_target": "gufo_nemochonk",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "packages": [
+    {
+      "name": "icu-uc",
+      "pkg_config": "icu-uc"
+    }
+  ],
+  "providers": [
+    {
+      "id": "nemochonk",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:nemochonk"
+      ],
+      "model_ids": [
+        "NemoChonk-Nano-95B-A7B-Preview",
+        "Mistral 5 Nano"
+      ],
+      "speculative": [
+        "mtp"
+      ],
+      "target": "gufo_nemochonk_text",
+      "entry": "nemochonk_provider_register"
+    }
+  ],
+  "options": [
+    {
+      "name": "--mtp-drafts",
+      "type": "integer",
+      "commands": [
+        "serve",
+        "prompt",
+        "chat",
+        "bench"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "Most tokens embedded MTP (blk.40) drafts per step, 1 to 7 (default 3)"
+    },
+    {
+      "name": "--reasoning-effort",
+      "type": "string",
+      "commands": [
+        "serve",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "Default reasoning_effort in [MODEL_SETTINGS]: low, high, or max (default high)"
+    }
+  ],
+  "targets": {
+    "gufo_nemochonk": {
+      "requires": []
+    },
+    "gufo_nemochonk_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_nemochonk_text": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "nemochonk_chat_template_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_kernels_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "nemochonk_vision_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "nemochonk_eval_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    }
+  },
+  "licenses": [
+    "LICENSE"
+  ]
+}

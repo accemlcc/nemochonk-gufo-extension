@@ -1,0 +1,677 @@
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <set>
+#include <vector>
+
+#include "kernels/rocm/nemochonk_kernels.h"
+
+using namespace gufo::models::nemochonk::kernels;
+
+namespace {
+
+#define CHECK_HIP(x)                                                    \
+  do {                                                                  \
+    hipError_t err = (x);                                               \
+    if (err != hipSuccess) {                                            \
+      std::fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__, \
+                   hipGetErrorString(err));                             \
+      std::exit(1);                                                     \
+    }                                                                   \
+  } while (0)
+
+template <typename T>
+T* DevAlloc(std::size_t n) {
+  T* p = nullptr;
+  CHECK_HIP(hipMalloc(&p, n * sizeof(T)));
+  return p;
+}
+
+template <typename T>
+T* ToDev(const std::vector<T>& v) {
+  T* p = DevAlloc<T>(v.size());
+  CHECK_HIP(hipMemcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice));
+  return p;
+}
+
+template <typename T>
+std::vector<T> FromDev(const T* p, std::size_t n) {
+  std::vector<T> v(n);
+  CHECK_HIP(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
+  return v;
+}
+
+std::uint16_t HostF32ToBf16(float f) {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return static_cast<std::uint16_t>(u >> 16);
+}
+
+float HostBf16ToF32(std::uint16_t b) {
+  const std::uint32_t u = static_cast<std::uint32_t>(b) << 16;
+  float f = 0.0f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+float HostE8M0Half(std::uint8_t e) {
+  const std::uint32_t bits =
+      (e == 0) ? 0x00400000u : (static_cast<std::uint32_t>(e) << 23);
+  float f = 0.0f;
+  std::memcpy(&f, &bits, 4);
+  return f * 0.5f;
+}
+
+constexpr float kMxfp4HostLut[16] = {
+    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
+};
+
+float MaxAbsErr(const std::vector<float>& a, const std::vector<float>& b) {
+  float m = 0.0f;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    m = std::max(m, std::fabs(a[i] - b[i]));
+  }
+  return m;
+}
+
+void AssertErr(const char* name, float err, float tol) {
+  std::printf("  %-32s max_err=%.3e (tol=%.1e)\n", name, err, tol);
+  if (!(err <= tol)) {
+    std::fprintf(stderr, "FAIL: %s exceeded tolerance\n", name);
+    std::exit(1);
+  }
+}
+
+void TestHyperConnections(std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const int N = 5, D = 512;
+  std::vector<float> x(N * D), hc_r(3), hc_w(3), mix(9, 0.0f), norm_w(D),
+      upd(N * D);
+  for (auto& v : x) v = dist(rng);
+  for (auto& v : hc_r) v = dist(rng);
+  for (auto& v : hc_w) v = dist(rng);
+  for (int i = 0; i < 3; ++i) mix[i * 3 + i] = 0.8f + 0.05f * i;
+  for (auto& v : norm_w) v = 0.5f + std::fabs(dist(rng));
+  for (auto& v : upd) v = dist(rng);
+
+  float* d_x = ToDev(x);
+  float* d_st = DevAlloc<float>(N * 3 * D);
+  float* d_hcr = ToDev(hc_r);
+  float* d_hcw = ToDev(hc_w);
+  float* d_mix = ToDev(mix);
+  float* d_nw = ToDev(norm_w);
+  float* d_upd = ToDev(upd);
+  float* d_out = DevAlloc<float>(N * D);
+
+  assert(LaunchHcInitStreams(d_x, d_st, N, D, nullptr));
+  assert(LaunchHcWrite(d_st, d_mix, d_hcw, d_upd, N, D, nullptr));
+  assert(LaunchHcReadRmsNorm(d_st, d_hcr, d_nw, d_out, N, D, 1e-5f, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+
+  const auto got = FromDev(d_out, N * D);
+  std::vector<float> ref(N * D);
+  for (int t = 0; t < N; ++t) {
+    double ss = 0.0;
+    std::vector<float> tmp(D);
+    for (int d = 0; d < D; ++d) {
+      float s[3];
+      for (int k = 0; k < 3; ++k) {
+        s[k] = mix[k * 3 + k] * x[t * D + d] + hc_w[k] * upd[t * D + d];
+      }
+      tmp[d] = hc_r[0] * s[0] + hc_r[1] * s[1] + hc_r[2] * s[2];
+      ss += double(tmp[d]) * tmp[d];
+    }
+    const float inv = 1.0f / std::sqrt(float(ss / D) + 1e-5f);
+    for (int d = 0; d < D; ++d) ref[t * D + d] = tmp[d] * inv * norm_w[d];
+  }
+  AssertErr("HyperConnections+RmsNorm", MaxAbsErr(got, ref), 1e-5f);
+
+  for (float* p : {d_x, d_st, d_hcr, d_hcw, d_mix, d_nw, d_upd, d_out})
+    CHECK_HIP(hipFree(p));
+}
+
+void TestBf16Linear(hipblasHandle_t blas, std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  const int in_dim = 768, out_dim = 512;
+  std::vector<std::uint16_t> w(out_dim * in_dim);
+  for (auto& v : w) v = HostF32ToBf16(dist(rng));
+
+  for (int N : {1, 4, 32}) {
+    std::vector<float> x(N * in_dim);
+    for (auto& v : x) v = dist(rng);
+
+    auto* d_w = ToDev(w);
+    auto* d_x = ToDev(x);
+    auto* d_y = DevAlloc<float>(N * out_dim);
+    auto* d_xbf = DevAlloc<std::uint16_t>(N * in_dim);
+
+    assert(LaunchBf16Linear(blas, d_w, d_x, d_y, d_xbf, N, in_dim, out_dim,
+                            false, nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto got = FromDev(d_y, N * out_dim);
+
+    std::vector<float> ref(N * out_dim, 0.0f);
+    for (int t = 0; t < N; ++t) {
+      for (int o = 0; o < out_dim; ++o) {
+        double acc = 0.0;
+        for (int i = 0; i < in_dim; ++i) {
+          const float xv = (N > 8) ? HostBf16ToF32(HostF32ToBf16(x[t * in_dim + i]))
+                                   : x[t * in_dim + i];
+          acc += double(HostBf16ToF32(w[o * in_dim + i])) * xv;
+        }
+        ref[t * out_dim + o] = static_cast<float>(acc);
+      }
+    }
+    char label[64];
+    std::snprintf(label, sizeof(label), "Bf16Linear (N=%d)", N);
+    AssertErr(label, MaxAbsErr(got, ref), 1e-4f);
+
+    CHECK_HIP(hipFree(d_w));
+    CHECK_HIP(hipFree(d_x));
+    CHECK_HIP(hipFree(d_y));
+    CHECK_HIP(hipFree(d_xbf));
+  }
+}
+
+void TestGdp(std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+  const int N = 6, H = 4, D = 128, V = 64, R = 3, Kconv = 4;
+  const int q_dim = H * D, k_dim = R * H * D, v_dim = R * H * V;
+  const int C = q_dim + k_dim + v_dim;
+
+  std::vector<float> q(N * q_dim), k(N * k_dim), v(N * v_dim);
+  std::vector<float> cw(C * Kconv), cs_init((Kconv - 1) * C, 0.0f);
+  std::vector<float> alpha(N * H), beta(N * R * H), ssm_a(H), dt_b(H),
+      gate(N * H * V), ssm_norm(H * V);
+  for (auto& x : q) x = dist(rng);
+  for (auto& x : k) x = dist(rng);
+  for (auto& x : v) x = dist(rng);
+  for (auto& x : cw) x = dist(rng);
+  for (auto& x : cs_init) x = dist(rng);
+  for (auto& x : alpha) x = dist(rng);
+  for (auto& x : beta) x = dist(rng);
+  for (auto& x : ssm_a) x = -0.5f - std::fabs(dist(rng));
+  for (auto& x : dt_b) x = dist(rng);
+  for (auto& x : gate) x = dist(rng);
+  for (auto& x : ssm_norm) x = 0.5f + std::fabs(dist(rng));
+
+  // Batched GPU run (N=6 at once).
+  float* d_q = ToDev(q);
+  float* d_k = ToDev(k);
+  float* d_v = ToDev(v);
+  float* d_cw = ToDev(cw);
+  float* d_cs = ToDev(cs_init);
+  float* d_mix = DevAlloc<float>(N * C);
+  float* d_alpha = ToDev(alpha);
+  float* d_beta = ToDev(beta);
+  float* d_a = ToDev(ssm_a);
+  float* d_dtb = ToDev(dt_b);
+  float* d_state = DevAlloc<float>(H * D * V);
+  CHECK_HIP(hipMemset(d_state, 0, H * D * V * sizeof(float)));
+  float* d_out = DevAlloc<float>(N * H * V);
+  float* d_gate = ToDev(gate);
+  float* d_snorm = ToDev(ssm_norm);
+
+  assert(LaunchGdpConv1dSilu(d_q, d_k, d_v, d_cw, d_cs, d_mix, N, q_dim, k_dim,
+                             v_dim, Kconv, true, nullptr));
+  assert(LaunchGdpRecurrence(d_mix, d_alpha, d_beta, d_a, d_dtb, d_state, d_out,
+                             N, H, D, V, R, 0.0f, true, nullptr));
+  assert(LaunchGdpGateRmsNorm(d_out, d_gate, d_snorm, N, H, V, 1e-5f, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  const auto got_batched = FromDev(d_out, N * H * V);
+  const auto state_batched = FromDev(d_state, H * D * V);
+
+  // Step-by-step (N=1 x 6) GPU run — must match batched!
+  CHECK_HIP(hipMemcpy(d_cs, cs_init.data(), cs_init.size() * sizeof(float),
+                      hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemset(d_state, 0, H * D * V * sizeof(float)));
+  std::vector<float> got_serial(N * H * V);
+  for (int t = 0; t < N; ++t) {
+    assert(LaunchGdpConv1dSilu(d_q + t * q_dim, d_k + t * k_dim, d_v + t * v_dim,
+                               d_cw, d_cs, d_mix, 1, q_dim, k_dim, v_dim, Kconv,
+                               true, nullptr));
+    assert(LaunchGdpRecurrence(d_mix, d_alpha + t * H, d_beta + t * R * H, d_a,
+                               d_dtb, d_state, d_out + t * H * V, 1, H, D, V, R,
+                               0.0f, true, nullptr));
+    assert(LaunchGdpGateRmsNorm(d_out + t * H * V, d_gate + t * H * V, d_snorm,
+                                1, H, V, 1e-5f, nullptr));
+  }
+  CHECK_HIP(hipDeviceSynchronize());
+  got_serial = FromDev(d_out, N * H * V);
+  const auto state_serial = FromDev(d_state, H * D * V);
+  AssertErr("GDP batched vs serial out", MaxAbsErr(got_batched, got_serial),
+            1e-6f);
+  AssertErr("GDP batched vs serial state",
+            MaxAbsErr(state_batched, state_serial), 1e-6f);
+
+  // CPU FP64 reference!
+  auto silu = [](double x) { return x / (1.0 + std::exp(-x)); };
+  std::vector<double> h_cs(cs_init.begin(), cs_init.end());
+  std::vector<double> S(H * D * V, 0.0);
+  std::vector<float> ref(N * H * V);
+  for (int t = 0; t < N; ++t) {
+    std::vector<double> mix(C);
+    for (int c = 0; c < C; ++c) {
+      double x = 0.0;
+      if (c < q_dim) x = q[t * q_dim + c];
+      else if (c < q_dim + k_dim) x = k[t * k_dim + (c - q_dim)];
+      else x = v[t * v_dim + (c - q_dim - k_dim)];
+      double acc = cw[c * 4 + 0] * h_cs[0 * C + c] +
+                   cw[c * 4 + 1] * h_cs[1 * C + c] +
+                   cw[c * 4 + 2] * h_cs[2 * C + c] + cw[c * 4 + 3] * x;
+      h_cs[0 * C + c] = h_cs[1 * C + c];
+      h_cs[1 * C + c] = h_cs[2 * C + c];
+      h_cs[2 * C + c] = x;
+      mix[c] = silu(acc);
+    }
+    for (int hi = 0; hi < H; ++hi) {
+      double g_in = alpha[t * H + hi] + dt_b[hi];
+      double sp = g_in > 20.0 ? g_in : std::log1p(std::exp(g_in));
+      double decay = std::exp(sp * ssm_a[hi]);
+      for (int s = 0; s < R; ++s) {
+        double kvec[D];
+        double kss = 0.0;
+        for (int i = 0; i < D; ++i) {
+          kvec[i] = mix[q_dim + (s * H + hi) * D + i];
+          kss += kvec[i] * kvec[i];
+        }
+        double kinv = 1.0 / std::sqrt(kss + 1e-6);
+        for (int i = 0; i < D; ++i) kvec[i] *= kinv;
+        double b_val = 1.0 / (1.0 + std::exp(-double(beta[(t * R + s) * H + hi])));
+        if (s == 0) {
+          for (int i = 0; i < D * V; ++i) S[hi * D * V + i] *= decay;
+        }
+        double delta[V];
+        for (int j = 0; j < V; ++j) {
+          double vp = 0.0;
+          for (int i = 0; i < D; ++i) vp += S[(hi * D + i) * V + j] * kvec[i];
+          double vv = mix[q_dim + k_dim + (s * H + hi) * V + j];
+          delta[j] = b_val * (vv - vp);
+        }
+        for (int i = 0; i < D; ++i) {
+          for (int j = 0; j < V; ++j) {
+            S[(hi * D + i) * V + j] += kvec[i] * delta[j];
+          }
+        }
+      }
+      double qvec[D];
+      double qss = 0.0;
+      for (int i = 0; i < D; ++i) {
+        qvec[i] = mix[hi * D + i];
+        qss += qvec[i] * qvec[i];
+      }
+      double qinv = (1.0 / std::sqrt(qss + 1e-6)) / std::sqrt(double(D));
+      double ovec[V];
+      double oss = 0.0;
+      for (int j = 0; j < V; ++j) {
+        double o = 0.0;
+        for (int i = 0; i < D; ++i) o += S[(hi * D + i) * V + j] * (qvec[i] * qinv);
+        o *= silu(gate[(t * H + hi) * V + j]);
+        ovec[j] = o;
+        oss += o * o;
+      }
+      double oinv = 1.0 / std::sqrt(oss / V + 1e-5);
+      for (int j = 0; j < V; ++j) {
+        ref[(t * H + hi) * V + j] =
+            static_cast<float>(ovec[j] * oinv * ssm_norm[hi * V + j]);
+      }
+    }
+  }
+  AssertErr("GDP GPU vs CPU FP64", MaxAbsErr(got_batched, ref), 5e-5f);
+
+  for (float* p : {d_q, d_k, d_v, d_cw, d_cs, d_mix, d_alpha, d_beta, d_a,
+                   d_dtb, d_state, d_out, d_gate, d_snorm})
+    CHECK_HIP(hipFree(p));
+}
+
+void TestIndexerAndMqa(std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+  const int max_kv = 2500, n_tok = 3, pos0 = max_kv - n_tok;
+  const int idx_h = 4, idx_d = 128, top_k = 64;
+  const int n_heads = 16, head_dim = 256;
+
+  std::vector<float> k_idx(max_kv * idx_d), q_idx(n_tok * idx_h * idx_d),
+      w_idx(n_tok * idx_h);
+  std::vector<float> k_all(max_kv * head_dim), v_all(max_kv * head_dim),
+      q_all(n_tok * n_heads * head_dim);
+  for (auto& x : k_idx) x = dist(rng);
+  for (auto& x : q_idx) x = dist(rng);
+  for (auto& x : w_idx) x = dist(rng);
+  for (auto& x : k_all) x = dist(rng);
+  for (auto& x : v_all) x = dist(rng);
+  for (auto& x : q_all) x = dist(rng);
+
+  auto* d_kidx_f = ToDev(k_idx);
+  auto* d_kidx_h = DevAlloc<std::uint16_t>(max_kv * idx_d);
+  assert(LaunchIdxCacheAppendFp16(d_kidx_f, d_kidx_h, 0, max_kv, idx_d,
+                                  nullptr));
+
+  auto* d_qidx = ToDev(q_idx);
+  auto* d_widx = ToDev(w_idx);
+  auto* d_scores = DevAlloc<float>(n_tok * max_kv);
+  auto* d_topk = DevAlloc<std::int32_t>(n_tok * top_k);
+
+  assert(LaunchIndexerTopK(d_qidx, d_widx, d_kidx_h, d_scores, d_topk, pos0,
+                           n_tok, idx_h, idx_d, top_k, max_kv, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+
+  const auto got_topk = FromDev(d_topk, n_tok * top_k);
+  const auto got_scores = FromDev(d_scores, n_tok * max_kv);
+
+  // Verify Top-K set matches CPU scores for every token!
+  for (int t = 0; t < n_tok; ++t) {
+    const int valid = pos0 + t + 1;
+    std::vector<int> order(valid);
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                      [&](int a, int b) {
+                        return got_scores[t * max_kv + a] >
+                               got_scores[t * max_kv + b];
+                      });
+    const float kth_score = got_scores[t * max_kv + order[top_k - 1]];
+    std::set<int> got_set;
+    for (int i = 0; i < top_k; ++i) {
+      const int idx = got_topk[t * top_k + i];
+      assert(idx >= 0 && idx < valid);
+      assert(got_scores[t * max_kv + idx] >= kth_score - 1e-6f);
+      got_set.insert(idx);
+    }
+    assert(static_cast<int>(got_set.size()) == top_k);
+  }
+  std::printf("  %-32s PASS (exact Top-%d of %d)\n", "IndexerRadixTopK",
+              top_k, max_kv);
+
+  // Test Dense & Sparse MQA Attention against CPU reference.
+  auto* d_kf = ToDev(k_all);
+  auto* d_vf = ToDev(v_all);
+  auto* d_kc = DevAlloc<std::uint16_t>(max_kv * head_dim);
+  auto* d_vc = DevAlloc<std::uint16_t>(max_kv * head_dim);
+  assert(LaunchKvCacheAppendFp16(d_kf, d_vf, d_kc, d_vc, 0, max_kv, head_dim,
+                                 nullptr));
+  auto* d_q = ToDev(q_all);
+  auto* d_o = DevAlloc<float>(n_tok * n_heads * head_dim);
+
+  const float scale = 1.0f / std::sqrt(float(head_dim));
+  // Sparse test:
+  assert(LaunchMqaAttention(d_q, d_kc, d_vc, d_topk, d_o, pos0, n_tok, n_heads,
+                            head_dim, top_k, scale, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  const auto got_sparse = FromDev(d_o, n_tok * n_heads * head_dim);
+
+  // Read back FP16 KV so CPU uses identical FP16 values.
+  const auto kc_h = FromDev(d_kc, max_kv * head_dim);
+  const auto vc_h = FromDev(d_vc, max_kv * head_dim);
+  auto h2f = [](std::uint16_t u) -> float {
+    __half h;
+    std::memcpy(static_cast<void*>(&h), &u, 2);
+    return __half2float(h);
+  };
+
+  std::vector<float> ref_sparse(n_tok * n_heads * head_dim, 0.0f);
+  for (int t = 0; t < n_tok; ++t) {
+    for (int h = 0; h < n_heads; ++h) {
+      std::vector<double> logits(top_k);
+      double mx = -1e30;
+      for (int m = 0; m < top_k; ++m) {
+        const int j = got_topk[t * top_k + m];
+        double dot = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+          dot += double(q_all[(t * n_heads + h) * head_dim + d]) *
+                 h2f(kc_h[j * head_dim + d]);
+        }
+        logits[m] = dot * scale;
+        mx = std::max(mx, logits[m]);
+      }
+      double sum = 0.0;
+      for (int m = 0; m < top_k; ++m) {
+        logits[m] = std::exp(logits[m] - mx);
+        sum += logits[m];
+      }
+      for (int d = 0; d < head_dim; ++d) {
+        double acc = 0.0;
+        for (int m = 0; m < top_k; ++m) {
+          const int j = got_topk[t * top_k + m];
+          acc += logits[m] * h2f(vc_h[j * head_dim + d]);
+        }
+        ref_sparse[(t * n_heads + h) * head_dim + d] = float(acc / sum);
+      }
+    }
+  }
+  AssertErr("MQA Sparse Attention", MaxAbsErr(got_sparse, ref_sparse), 1e-5f);
+
+  // Dense test (small prefix: pos0=0, n_tok=3):
+  assert(LaunchMqaAttention(d_q, d_kc, d_vc, nullptr, d_o, 0, n_tok, n_heads,
+                            head_dim, 0, scale, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  const auto got_dense = FromDev(d_o, n_tok * n_heads * head_dim);
+  std::vector<float> ref_dense(n_tok * n_heads * head_dim, 0.0f);
+  for (int t = 0; t < n_tok; ++t) {
+    const int valid = t + 1;
+    for (int h = 0; h < n_heads; ++h) {
+      std::vector<double> logits(valid);
+      double mx = -1e30;
+      for (int j = 0; j < valid; ++j) {
+        double dot = 0.0;
+        for (int d = 0; d < head_dim; ++d)
+          dot += double(q_all[(t * n_heads + h) * head_dim + d]) *
+                 h2f(kc_h[j * head_dim + d]);
+        logits[j] = dot * scale;
+        mx = std::max(mx, logits[j]);
+      }
+      double sum = 0.0;
+      for (int j = 0; j < valid; ++j) {
+        logits[j] = std::exp(logits[j] - mx);
+        sum += logits[j];
+      }
+      for (int d = 0; d < head_dim; ++d) {
+        double acc = 0.0;
+        for (int j = 0; j < valid; ++j)
+          acc += logits[j] * h2f(vc_h[j * head_dim + d]);
+        ref_dense[(t * n_heads + h) * head_dim + d] = float(acc / sum);
+      }
+    }
+  }
+  AssertErr("MQA Dense Causal Attention", MaxAbsErr(got_dense, ref_dense),
+            1e-5f);
+
+  CHECK_HIP(hipFree(d_kidx_f));
+  CHECK_HIP(hipFree(d_kidx_h));
+  CHECK_HIP(hipFree(d_qidx));
+  CHECK_HIP(hipFree(d_widx));
+  CHECK_HIP(hipFree(d_scores));
+  CHECK_HIP(hipFree(d_topk));
+  CHECK_HIP(hipFree(d_kf));
+  CHECK_HIP(hipFree(d_vf));
+  CHECK_HIP(hipFree(d_kc));
+  CHECK_HIP(hipFree(d_vc));
+  CHECK_HIP(hipFree(d_q));
+  CHECK_HIP(hipFree(d_o));
+}
+
+void TestMxfp4Moe(std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+  std::uniform_int_distribution<int> byte_dist(0, 255);
+  std::uniform_int_distribution<int> exp_dist(120, 128);
+
+  const int N = 12, E = 32, K = 4, D = 768, FF = 256;
+  const float clamp_lim = 16.0f;
+
+  std::vector<float> latent(N * D), logits(N * E), bias(E);
+  for (auto& v : latent) v = dist(rng);
+  for (auto& v : logits) v = dist(rng) * 4.0f;
+  for (auto& v : bias) v = dist(rng);
+
+  const std::size_t up_blocks = std::size_t(E) * FF * (D / 32);
+  const std::size_t dn_blocks = std::size_t(E) * D * (FF / 32);
+  std::vector<std::uint8_t> up_aos(up_blocks * 17), dn_aos(dn_blocks * 17);
+  for (std::size_t b = 0; b < up_blocks; ++b) {
+    up_aos[b * 17] = static_cast<std::uint8_t>(exp_dist(rng));
+    for (int j = 0; j < 16; ++j)
+      up_aos[b * 17 + 1 + j] = static_cast<std::uint8_t>(byte_dist(rng));
+  }
+  for (std::size_t b = 0; b < dn_blocks; ++b) {
+    dn_aos[b * 17] = static_cast<std::uint8_t>(exp_dist(rng));
+    for (int j = 0; j < 16; ++j)
+      dn_aos[b * 17 + 1 + j] = static_cast<std::uint8_t>(byte_dist(rng));
+  }
+
+  std::vector<std::uint8_t> up_qs(up_blocks * 16), up_sc(up_blocks);
+  std::vector<std::uint8_t> dn_qs(dn_blocks * 16), dn_sc(dn_blocks);
+  RepackMxfp4AoSToSoA(up_aos.data(), up_qs.data(), up_sc.data(), up_blocks);
+  RepackMxfp4AoSToSoA(dn_aos.data(), dn_qs.data(), dn_sc.data(), dn_blocks);
+
+  auto* d_lat = ToDev(latent);
+  auto* d_lg = ToDev(logits);
+  auto* d_b = ToDev(bias);
+  auto* d_ids = DevAlloc<std::int32_t>(N * K);
+  auto* d_wts = DevAlloc<float>(N * K);
+  auto* d_up_qs = ToDev(up_qs);
+  auto* d_up_sc = ToDev(up_sc);
+  auto* d_dn_qs = ToDev(dn_qs);
+  auto* d_dn_sc = ToDev(dn_sc);
+  auto* d_mid = DevAlloc<float>(N * K * FF);
+  auto* d_out_dir = DevAlloc<float>(N * D);
+  auto* d_out_grp = DevAlloc<float>(N * D);
+
+  assert(LaunchMoeRouteTopK(d_lg, d_b, d_ids, d_wts, N, E, K, false, true,
+                            3.16f, nullptr));
+  Mxfp4SoA up_soa{d_up_qs, d_up_sc};
+  Mxfp4SoA dn_soa{d_dn_qs, d_dn_sc};
+  assert(LaunchMxfp4MoeUpAct(d_lat, up_soa, d_ids, d_mid, N, K, D, FF,
+                             clamp_lim, nullptr));
+  assert(LaunchMxfp4MoeDownAccum(d_mid, dn_soa, d_ids, d_wts, d_out_dir, N, K,
+                                 D, FF, nullptr));
+
+  MoeGroupScratch gs;
+  gs.expert_counts = DevAlloc<std::int32_t>(E);
+  gs.expert_offsets = DevAlloc<std::int32_t>(std::max(E + 1, 82));
+  gs.sorted_pair_idx = DevAlloc<std::int32_t>(N * K);
+  gs.mid_buf = DevAlloc<float>(N * K * FF);
+  gs.down_tmp = DevAlloc<float>(8 * K * D);
+  gs.latent_bf16 = DevAlloc<std::uint16_t>(N * D);
+  auto* d_out_sm = DevAlloc<float>(4 * D);
+  assert(LaunchMxfp4MoeGrouped(d_lat, up_soa, dn_soa, d_ids, d_wts, d_out_grp,
+                               gs, N, E, K, D, FF, clamp_lim, nullptr));
+  assert(LaunchMxfp4MoeSmallGrouped(d_lat, up_soa, dn_soa, d_ids, d_wts,
+                                    d_out_sm, gs, 4, K, D, FF, clamp_lim,
+                                    nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+
+  const auto got_dir = FromDev(d_out_dir, N * D);
+  const auto got_grp = FromDev(d_out_grp, N * D);
+  const auto got_sm = FromDev(d_out_sm, 4 * D);
+  const auto ids_h = FromDev(d_ids, N * K);
+  const auto wts_h = FromDev(d_wts, N * K);
+
+  // CPU exact MXFP4 reference!
+  auto mxfp4_row_dot = [](const std::uint8_t* aos, const float* x, int Kdim) {
+    double acc = 0.0;
+    const int nb = Kdim / 32;
+    for (int b = 0; b < nb; ++b) {
+      const float sc = HostE8M0Half(aos[b * 17]);
+      double bs = 0.0;
+      for (int j = 0; j < 16; ++j) {
+        const std::uint8_t q = aos[b * 17 + 1 + j];
+        bs += kMxfp4HostLut[q & 0x0f] * x[b * 32 + j];
+        bs += kMxfp4HostLut[q >> 4] * x[b * 32 + 16 + j];
+      }
+      acc += bs * sc;
+    }
+    return float(acc);
+  };
+
+  std::vector<float> ref(N * D, 0.0f);
+  for (int t = 0; t < N; ++t) {
+    for (int k = 0; k < K; ++k) {
+      const int e = ids_h[t * K + k];
+      const float wt = wts_h[t * K + k];
+      std::vector<float> mid(FF);
+      for (int r = 0; r < FF; ++r) {
+        const std::size_t off = (std::size_t(e) * FF + r) * (D / 32) * 17;
+        float v = mxfp4_row_dot(up_aos.data() + off, latent.data() + t * D, D);
+        if (v <= 0.0f) {
+          mid[r] = 0.0f;
+        } else {
+          float c = clamp_lim * std::tanh(v / clamp_lim);
+          mid[r] = c * c;
+        }
+      }
+      for (int r = 0; r < D; ++r) {
+        const std::size_t off = (std::size_t(e) * D + r) * (FF / 32) * 17;
+        ref[t * D + r] +=
+            wt * mxfp4_row_dot(dn_aos.data() + off, mid.data(), FF);
+      }
+    }
+  }
+  float max_ref_mag = 0.0f;
+  for (float v : ref) max_ref_mag = std::max(max_ref_mag, std::fabs(v));
+  std::printf("  MXFP4 MoE max_ref=%.1f | abs_dir=%.3e abs_grp=%.3e abs_dg=%.3e\n",
+              max_ref_mag, MaxAbsErr(got_dir, ref), MaxAbsErr(got_grp, ref),
+              MaxAbsErr(got_dir, got_grp));
+  std::vector<float> ref_sm(ref.begin(), ref.begin() + 4 * D);
+  AssertErr("MXFP4 MoE SmallGrouped vs CPU (norm)",
+            MaxAbsErr(got_sm, ref_sm) / std::max(1.0f, max_ref_mag), 1e-5f);
+  AssertErr("MXFP4 MoE Direct vs CPU (norm)",
+            MaxAbsErr(got_dir, ref) / std::max(1.0f, max_ref_mag), 1e-5f);
+  // Grouped path uses RDNA 3.5 BF16 WMMA (~7-bit mantissa on activations + squared act).
+  AssertErr("MXFP4 MoE Grouped vs CPU (norm)",
+            MaxAbsErr(got_grp, ref) / std::max(1.0f, max_ref_mag), 5e-3f);
+  AssertErr("MXFP4 MoE Direct vs Grouped (norm)",
+            MaxAbsErr(got_dir, got_grp) / std::max(1.0f, max_ref_mag), 5e-3f);
+
+  CHECK_HIP(hipFree(d_out_sm));
+  CHECK_HIP(hipFree(gs.down_tmp));
+  CHECK_HIP(hipFree(gs.latent_bf16));
+  CHECK_HIP(hipFree(d_lat));
+  CHECK_HIP(hipFree(d_lg));
+  CHECK_HIP(hipFree(d_b));
+  CHECK_HIP(hipFree(d_ids));
+  CHECK_HIP(hipFree(d_wts));
+  CHECK_HIP(hipFree(d_up_qs));
+  CHECK_HIP(hipFree(d_up_sc));
+  CHECK_HIP(hipFree(d_dn_qs));
+  CHECK_HIP(hipFree(d_dn_sc));
+  CHECK_HIP(hipFree(d_mid));
+  CHECK_HIP(hipFree(d_out_dir));
+  CHECK_HIP(hipFree(d_out_grp));
+  CHECK_HIP(hipFree(gs.expert_counts));
+  CHECK_HIP(hipFree(gs.expert_offsets));
+  CHECK_HIP(hipFree(gs.sorted_pair_idx));
+  CHECK_HIP(hipFree(gs.mid_buf));
+}
+
+}  // namespace
+
+int main() {
+  int dev_count = 0;
+  if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count == 0) {
+    std::printf("SKIP: no HIP device available\n");
+    return 77;
+  }
+  hipblasHandle_t blas = nullptr;
+  assert(hipblasCreate(&blas) == HIPBLAS_STATUS_SUCCESS);
+
+  std::mt19937 rng(42);
+  std::printf("Running nemochonk_kernels_test on gfx1151...\n");
+  TestHyperConnections(rng);
+  TestBf16Linear(blas, rng);
+  TestGdp(rng);
+  TestIndexerAndMqa(rng);
+  TestMxfp4Moe(rng);
+
+  hipblasDestroy(blas);
+  std::printf("PASS: nemochonk_kernels_test\n");
+  return 0;
+}

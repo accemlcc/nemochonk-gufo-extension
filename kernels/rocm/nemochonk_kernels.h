@@ -1,0 +1,264 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace gufo::models::nemochonk::kernels {
+
+// Weight storage types supported by NemoChonk kernels.
+enum class WeightType : std::uint8_t {
+  kF32 = 0,
+  kBF16 = 1,
+  kQ8_0 = 2,
+  kMxfp4SoA = 3,  // Repacked 16-byte aligned qs + contiguous E8M0 scales
+};
+
+// Repacked MXFP4 matrix (N_experts x M rows x K cols, K % 32 == 0).
+// Exact same byte footprint as GGML block_mxfp4 (17 bytes / 32 elements):
+//   qs:     [N_experts * M * (K / 2)]  bytes (split-half nibbles per 32-block)
+//   scales: [N_experts * M * (K / 32)] bytes (raw E8M0 exponent bytes)
+struct Mxfp4SoA {
+  const std::uint8_t* qs{nullptr};
+  const std::uint8_t* scales{nullptr};
+};
+
+// Symmetric 4-bit SoA (32 elems/block: 16B split-half nibbles + FP16 scale)
+// used exclusively as a fast shadow lm_head for MTP greedy drafting!
+struct Q4SoA {
+  std::uint8_t* qs{nullptr};
+  std::uint16_t* scales{nullptr};
+};
+
+bool LaunchQuantizeBf16ToQ4SoA(const std::uint16_t* w_bf16, Q4SoA dst,
+                               int out_dim, int in_dim, hipStream_t stream);
+
+bool LaunchQ4Gemv1(Q4SoA w_q4, const float* x, float* y, int in_dim,
+                   int out_dim, hipStream_t stream);
+
+// Host helper to unpack GGML AoS block_mxfp4 (17 bytes per 32 elements:
+// byte 0 = E8M0 scale, bytes 1..16 = qs[16]) into aligned SoA buffers.
+void RepackMxfp4AoSToSoA(const std::uint8_t* aos_src, std::uint8_t* qs_dst,
+                         std::uint8_t* scales_dst, std::size_t n_blocks);
+
+// GPU version of AoS -> SoA repack (runs at full memory bandwidth ~200 GB/s).
+bool LaunchRepackMxfp4AoSToSoA(const std::uint8_t* d_aos_src,
+                               std::uint8_t* d_qs_dst,
+                               std::uint8_t* d_scales_dst,
+                               std::size_t n_blocks, hipStream_t stream);
+
+// ---------------- Linear / GEMV / GEMM ----------------
+
+// BF16 weight matrix W [out_dim, in_dim] (row-major) * x [n_tokens, in_dim] -> y [n_tokens, out_dim].
+// For n_tokens <= 8 uses coalesced Wave32 GEMV; for n_tokens > 8 uses RDNA 3.5 WMMA / hipBLAS GEMM.
+// If relu_clamp > 0.0f and n_tokens <= 5, fuses ClampedReluSqr into the GEMV epilogue!
+bool LaunchBf16Linear(void* hipblas_handle, const std::uint16_t* w_bf16,
+                      const float* x, float* y, std::uint16_t* x_bf16_scratch,
+                      int n_tokens, int in_dim, int out_dim, bool add_to_y,
+                      hipStream_t stream, float relu_clamp = 0.0f);
+
+// Fused multi-output BF16 GEMV for small-batch decode/verify (n_tokens <= 5):
+// reads x [n_tokens, in_dim] ONCE across up to 6 weight matrices in one launch!
+struct MultiBf16Proj {
+  static constexpr int kMaxOutputs = 6;
+  int count{0};
+  const std::uint16_t* w[kMaxOutputs]{};
+  float* y[kMaxOutputs]{};
+  int out_dim[kMaxOutputs]{};
+};
+
+bool LaunchBf16MultiLinear(const MultiBf16Proj& proj, const float* x,
+                           int n_tokens, int in_dim, hipStream_t stream);
+
+// F32 weight matrix W [out_dim, in_dim] * x [n_tokens, in_dim] -> y [n_tokens, out_dim].
+bool LaunchF32Linear(void* hipblas_handle, const float* w_f32, const float* x,
+                     float* y, int n_tokens, int in_dim, int out_dim,
+                     bool add_to_y, hipStream_t stream);
+
+// Convert F32 <-> BF16.
+bool LaunchF32ToBf16(const float* src, std::uint16_t* dst, std::size_t n,
+                     hipStream_t stream);
+
+// Embed lookup from BF16 token_embd [vocab, d_model] -> y [n_tokens, d_model] F32.
+bool LaunchEmbedGatherBf16(const std::uint16_t* embd_bf16,
+                           const std::int32_t* tokens, float* y, int n_tokens,
+                           int d_model, int vocab_size, hipStream_t stream);
+
+// ---------------- 3-Stream Hyper-Connections & Norms ----------------
+
+// Replicates x [n_tokens, d] into streams [n_tokens, 3, d].
+bool LaunchHcInitStreams(const float* x, float* streams, int n_tokens, int d,
+                         hipStream_t stream);
+
+// Fused: s[t, d] = sum_{k=0..2} w[k] * streams[t, k, d], then RMSNorm(s, norm_w, eps) -> out[t, d].
+bool LaunchHcReadRmsNorm(const float* streams, const float* hc_w,
+                         const float* norm_w, float* out, int n_tokens, int d,
+                         float eps, hipStream_t stream);
+
+// In-place: streams[t, i, d] = sum_j mix[i*3+j]*streams[t, j, d] + w[i]*update[t, d].
+bool LaunchHcWrite(float* streams, const float* mix_3x3, const float* hc_w,
+                   const float* update, int n_tokens, int d,
+                   hipStream_t stream);
+
+// Standard RMSNorm: out[t, d] = x[t, d] * rsqrt(mean(x^2) + eps) * w[d].
+bool LaunchRmsNorm(const float* x, const float* w, float* out, int n_tokens,
+                   int d, float eps, hipStream_t stream);
+
+// Standard LayerNorm (with weight + bias): out = (x - mean) * rsqrt(var + eps) * w + b.
+bool LaunchLayerNorm(const float* x, const float* w, const float* b, float* out,
+                     int n_tokens, int d, float eps, hipStream_t stream);
+
+// Elementwise Clamped Squared ReLU: y = (max(0, 16 * tanh(x / 16)))^2.
+bool LaunchClampedReluSqr(const float* x, float* y, std::size_t n,
+                          float clamp_limit, hipStream_t stream);
+
+// Elementwise residual add: out[i] = a[i] + b[i].
+bool LaunchAddF32(const float* a, const float* b, float* out, std::size_t n,
+                  hipStream_t stream);
+
+// ---------------- GDP (Gated DeltaProduct) ----------------
+
+// Concatenates q [N, 3072], k [N, 9216], v [N, 4608] -> qkv [N, 16896],
+// runs depthwise causal Conv1d (kernel=4) with conv_state [3, 16896], updates
+// conv_state in-place (if update_state == true), and applies SiLU -> mixed [N, 16896].
+// If step_conv_out != nullptr, saves post-token conv_state[t, 3, channels] for each t.
+bool LaunchGdpConv1dSilu(const float* q_in, const float* k_in,
+                         const float* v_in, const float* conv_w,
+                         float* conv_state, float* mixed_out, int n_tokens,
+                         int q_dim, int k_dim, int v_dim, int conv_k,
+                         bool update_state, hipStream_t stream,
+                         float* step_conv_out = nullptr);
+
+// Register-resident 3-step Householder Gated DeltaProduct recurrence.
+// State layout: ssm_state [n_heads=24, d_state=128, v_head_dim=64] F32.
+// mixed_qkv: [n_tokens, 16896] (q: [24,128], k: [3,24,128], v: [3,24,64]).
+// alpha_proj: [n_tokens, 24], beta_proj: [n_tokens, 72] ([3, 24]).
+// ssm_a: [24], ssm_dt_b: [24].
+// out: [n_tokens, 1536] ([24, 64]).
+// If step_ssm_out != nullptr, saves post-token ssm_state[t, H, D, V] for each t.
+bool LaunchGdpRecurrence(const float* mixed_qkv, const float* alpha_proj,
+                         const float* beta_proj, const float* ssm_a,
+                         const float* ssm_dt_b, float* ssm_state, float* out,
+                         int n_tokens, int n_heads, int d_state, int v_head_dim,
+                         int n_householder, float decay_min, bool update_state,
+                         hipStream_t stream, float* step_ssm_out = nullptr);
+
+// Fused: out = out * silu(gate), then per-head RMSNorm(v_head_dim, eps) * ssm_norm[n_heads*v_head_dim].
+bool LaunchGdpGateRmsNorm(float* out, const float* gate, const float* ssm_norm,
+                          int n_tokens, int n_heads, int v_head_dim, float eps,
+                          hipStream_t stream);
+
+// ---------------- MQA + Lightning Indexer ----------------
+
+// Appends K/V [n_tokens, head_dim] F32 into BF16/FP16 cache at positions [pos0 .. pos0+n_tokens-1].
+// Cache layout: [max_ctx, head_dim] stored as FP16 (__half / uint16_t).
+bool LaunchKvCacheAppendFp16(const float* k_in, const float* v_in,
+                             std::uint16_t* k_cache, std::uint16_t* v_cache,
+                             int pos0, int n_tokens, int head_dim,
+                             hipStream_t stream);
+
+// Appends Indexer K [n_tokens, idx_dim] F32 into FP16 cache at [pos0 .. pos0+n_tokens-1].
+bool LaunchIdxCacheAppendFp16(const float* k_idx, std::uint16_t* idx_k_cache,
+                              int pos0, int n_tokens, int idx_dim,
+                              hipStream_t stream);
+
+// Computes Lightning Indexer scores for each token t in [0..n_tokens-1] at pos = pos0 + t,
+// and selects Top-K key indices [n_tokens, top_k] (int32).
+// Only needed when pos0 + n_tokens > top_k.
+bool LaunchIndexerTopK(const float* q_idx, const float* w_idx,
+                       const std::uint16_t* idx_k_cache, float* scores_scratch,
+                       std::int32_t* topk_indices, int pos0, int n_tokens,
+                       int idx_heads, int idx_dim, int top_k, int max_kv_len,
+                       hipStream_t stream);
+
+// Multi-Query Attention (n_head=16, n_head_kv=1, head_dim=256, NoPE, scale=1/sqrt(head_dim)).
+// If topk_indices == nullptr: dense causal attention over [0 .. pos0 + t].
+// If topk_indices != nullptr: sparse attention over topk_indices[t, 0..top_k-1] (ignoring < 0).
+bool LaunchMqaAttention(const float* q, const std::uint16_t* k_cache,
+                        const std::uint16_t* v_cache,
+                        const std::int32_t* topk_indices, float* out, int pos0,
+                        int n_tokens, int n_heads, int head_dim, int top_k,
+                        float scale, hipStream_t stream);
+
+// ---------------- Latent MoE (512 MXFP4 experts, top-10) ----------------
+
+// Sigmoid router with bias in score (or logit) space, Top-K selection, renorm, scale.
+// logits: [n_tokens, n_experts] F32, bias: [n_experts] F32.
+// Outputs: topk_ids [n_tokens, top_k] int32, topk_weights [n_tokens, top_k] F32.
+bool LaunchMoeRouteTopK(const float* logits, const float* exp_probs_b,
+                        std::int32_t* topk_ids, float* topk_weights,
+                        int n_tokens, int n_experts, int top_k,
+                        bool bias_on_logits, bool norm_weights,
+                        float weights_scale, hipStream_t stream);
+
+// Direct MXFP4 routed expert Up + ClampedReluSqr for decode/small batch (n_tokens <= 16).
+// latent: [n_tokens, d_latent=768] F32.
+// up_exps: [n_experts=512, n_ff_exp=4096, d_latent=768] Mxfp4SoA.
+// mid_out: [n_tokens, top_k=10, n_ff_exp=4096] F32.
+bool LaunchMxfp4MoeUpAct(const float* latent, Mxfp4SoA up_exps,
+                         const std::int32_t* topk_ids, float* mid_out,
+                         int n_tokens, int top_k, int d_latent, int n_ff_exp,
+                         float clamp_limit, hipStream_t stream);
+
+// Direct MXFP4 routed expert Down + weighted sum across top_k -> latent_out [n_tokens, d_latent].
+// mid_in: [n_tokens, top_k, n_ff_exp] F32.
+// down_exps: [n_experts, d_latent=768, n_ff_exp=4096] Mxfp4SoA.
+bool LaunchMxfp4MoeDownAccum(const float* mid_in, Mxfp4SoA down_exps,
+                             const std::int32_t* topk_ids,
+                             const float* topk_weights, float* latent_out,
+                             int n_tokens, int top_k, int d_latent,
+                             int n_ff_exp, hipStream_t stream);
+
+// Batched/grouped MXFP4 MoE for prefill (n_tokens > 8):
+// Builds expert buckets on GPU/host and loads each active expert's MXFP4 weights
+// once for all tokens routed to it!
+struct MoeGroupScratch {
+  std::int32_t* expert_counts{nullptr};   // [n_experts] (also active_experts for N<=8)
+  std::int32_t* expert_offsets{nullptr};  // [n_experts + 1] (also group_offsets + active_count for N<=8)
+  std::int32_t* sorted_pair_idx{nullptr}; // [max_tokens * top_k] (pair = t * top_k + k)
+  float* mid_buf{nullptr};                // [max_tokens * top_k * n_ff_exp]
+  float* down_tmp{nullptr};               // [8 * top_k * d_latent] (optional, for small-batch dedup)
+  std::uint16_t* latent_bf16{nullptr};    // [max_tokens * d_latent] (optional, for WMMA Up)
+};
+
+// Small-batch (2 <= n_tokens <= 8, n_tokens * top_k <= 80) expert-deduplicated
+// MXFP4 MoE: groups active pairs in shared memory (zero memset, zero atomicAdd),
+// loads each unique expert once across all tokens routed to it!
+bool LaunchMxfp4MoeSmallGrouped(const float* latent, Mxfp4SoA up_exps,
+                                Mxfp4SoA down_exps,
+                                const std::int32_t* topk_ids,
+                                const float* topk_weights, float* latent_out,
+                                const MoeGroupScratch& scratch, int n_tokens,
+                                int top_k, int d_latent, int n_ff_exp,
+                                float clamp_limit, hipStream_t stream);
+
+bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
+                           Mxfp4SoA down_exps, const std::int32_t* topk_ids,
+                           const float* topk_weights, float* latent_out,
+                           const MoeGroupScratch& scratch, int n_tokens,
+                           int n_experts, int top_k, int d_latent, int n_ff_exp,
+                           float clamp_limit, hipStream_t stream);
+
+// ---------------- MTP Helper ----------------
+
+// Concatenates enorm(e) [N, D] and hnorm(h) [N, D] -> out [N, 2*D].
+bool LaunchMtpConcatNorms(const float* e, const float* enorm_w, const float* h,
+                          const float* hnorm_w, float* out_2d, int n_tokens,
+                          int d, float eps, hipStream_t stream);
+
+// Single-pass GPU argmax + top-1 softmax probability over logits [vocab_size].
+// Avoids 1 MB D2H logits transfer + 262k CPU exp() loop on every MTP draft step!
+struct ArgmaxScratch {
+  static constexpr int kBlocks = 256;
+  float* block_max{nullptr};       // [kBlocks]
+  std::int32_t* block_idx{nullptr};  // [kBlocks]
+  float* block_sum{nullptr};       // [kBlocks]
+  std::int32_t* out_id{nullptr};   // [1]
+  float* out_prob{nullptr};        // [1]
+};
+
+bool LaunchArgmaxConfidence(const float* logits, int vocab_size,
+                            const ArgmaxScratch& scratch, hipStream_t stream);
+
+}  // namespace gufo::models::nemochonk::kernels
