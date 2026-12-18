@@ -206,6 +206,19 @@ int main(int argc, char** argv) {
     (void)engine->ForwardTrunk(state.get(), pp512, false, &logits, nullptr, &err);
     dump("pp512 (warm)", p_pp, 1);
 
+    // 1b. pp1024 (1 warmup to populate hipBLASLt plan cache, then profiled!)
+    std::vector<std::int32_t> pp1024(1024, 1000);
+    pp1024[0] = model->tokenizer().bos();
+    for (int i = 1; i < 1024; ++i) pp1024[i] = 1000 + (i * 73) % 20000;
+    engine->SetProfileBreakdown(nullptr);
+    (void)state->Reset(engine->stream());
+    (void)engine->ForwardTrunk(state.get(), pp1024, false, &logits, nullptr, &err);
+    (void)state->Reset(engine->stream());
+    ProfileBreakdown p_pp1024;
+    engine->SetProfileBreakdown(&p_pp1024);
+    (void)engine->ForwardTrunk(state.get(), pp1024, false, &logits, nullptr, &err);
+    dump("pp1024 (warm)", p_pp1024, 1);
+
     // 2. tg N=1 (avg of 10)
     ProfileBreakdown p_tg1;
     engine->SetProfileBreakdown(&p_tg1);

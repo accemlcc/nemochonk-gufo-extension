@@ -602,11 +602,10 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     m.dst->scales = static_cast<const std::uint8_t*>(d_sc);
     total_bytes += qs_bytes + sc_bytes;
 
-    // Stream AoS bytes from disk via WeightUpload into GPU staging, then repack on GPU!
-    auto stage_up =
-        gufo::hip::WeightUpload::Create(reader->GetMappedRegions(), error);
-    if (!stage_up || !stage_up->CopyMapped(m.info->data, aos_bytes, staging, error) ||
-        !stage_up->Finish(error) ||
+    // Stream AoS bytes from disk via the shared WeightUpload into GPU staging,
+    // then repack on GPU!
+    if (!uploader->CopyMapped(m.info->data, aos_bytes, staging, error) ||
+        !uploader->Finish(error) ||
         !kernels::LaunchRepackMxfp4AoSToSoA(
             static_cast<const std::uint8_t*>(staging),
             static_cast<std::uint8_t*>(d_qs), static_cast<std::uint8_t*>(d_sc),
