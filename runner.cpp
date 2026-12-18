@@ -372,6 +372,14 @@ public:
         tool_call_id_(model_->tokenizer().Find(NemoChonkTokens::kToolCallOpen)),
         img_id_(model_->tokenizer().Find(NemoChonkTokens::kImg)),
         img_end_id_(model_->tokenizer().Find(NemoChonkTokens::kImgEnd)) {
+    const auto& tok = model_->tokenizer();
+    for (std::int32_t id = 0; id < tok.size(); ++id) {
+      if (tok.IsSpecial(id)) continue;
+      const std::string s = tok.Decode(id);
+      if (nl_id_ < 0 && s == "\n") nl_id_ = id;
+      if (probe_alpha_id_ < 0 && s == "a") probe_alpha_id_ = id;
+      if (nl_id_ >= 0 && probe_alpha_id_ >= 0) break;
+    }
     component_identity_ =
         artifact_fingerprint.empty()
             ? ProcessIdentity(model_.get(), max_context_)
@@ -699,7 +707,11 @@ public:
     }
 
     sampling::SamplerState work = sampler;
-    TextDecodeSelection anchor = Select(nc, work);
+    bool anchor_vnl = false;
+    TextDecodeSelection anchor = Select(nc, work, &anchor_vnl);
+    if (anchor_vnl && nl_id_ >= 0) {
+      sampler.Accept(static_cast<sampling::TokenId>(nl_id_));
+    }
     const std::size_t room = std::min<std::size_t>(
         {max_tokens - 1, max_context_ - nc.position() - 1,
          Session::kVerifyMax - 1});
@@ -751,7 +763,20 @@ public:
     std::uint32_t kept = 1;
     for (std::uint32_t i = 0; i < proposals.size(); ++i) {
       const auto logits = session.PassLogits(i);
-      const auto token = static_cast<std::int32_t>(work.Sample(logits));
+      bool step_vnl = false;
+      const auto token = SampleToken(work, logits, &step_vnl);
+      if (step_vnl) {
+        // Defer parallel `[TOOL_CALLS]` boundary across the synthetic `\n`
+        // close to the next DecodeStep anchor so host `sampler` stays in sync.
+        break;
+      }
+      if (nc.stop_at_eos() && IsStopToken(token)) {
+        step.stop = true;
+        step.terminal_logprobs = sampling::CollectLogprobs(
+            logits, static_cast<TextRunnerToken>(token),
+            sampler.config().logprobs);
+        break;
+      }
       if (token != proposals[i]) {
         work.DeferSample(static_cast<sampling::TokenId>(token));
         break;
@@ -759,11 +784,6 @@ public:
       auto logprobs = sampling::CollectLogprobs(
           logits, static_cast<TextRunnerToken>(token),
           sampler.config().logprobs);
-      if (nc.stop_at_eos() && IsStopToken(token)) {
-        step.stop = true;
-        step.terminal_logprobs = std::move(logprobs);
-        break;
-      }
       work.Accept(static_cast<sampling::TokenId>(token));
       ++kept;
       step.selections.push_back({.stop = false,
@@ -804,13 +824,67 @@ private:
     s.stop = true;
     return s;
   }
+  // Mistral 5's native tool syntax (`[TOOL_CALLS]name[ARGS]{...}`) has no
+  // closing delimiter after `}`, whereas Gufo's JsonConstraint::WithTools
+  // requires non-empty `close` ("\n") and `block_close` ("\n") (with
+  // `ends_output = true`). Right after a complete JSON arguments object,
+  // detect the synthetic `\n` close boundary and let the model emit `</s>`
+  // or a parallel `[TOOL_CALLS]` directly without ever forcing an OOD `\n`
+  // into the GPU state!
+  std::int32_t SampleToken(sampling::SamplerState& work,
+                           std::span<const float> logits,
+                           bool* consumed_virtual_nl = nullptr) const {
+    if (consumed_virtual_nl) *consumed_virtual_nl = false;
+    if (work.config().constraint != nullptr && nl_id_ >= 0 && eos_id_ >= 0 &&
+        probe_alpha_id_ >= 0 &&
+        !work.AllowsToken(static_cast<sampling::TokenId>(eos_id_)) &&
+        work.AllowsToken(static_cast<sampling::TokenId>(nl_id_)) &&
+        !work.AllowsToken(static_cast<sampling::TokenId>(probe_alpha_id_))) {
+      const bool can_parallel_now =
+          tool_call_id_ >= 0 &&
+          work.AllowsToken(static_cast<sampling::TokenId>(tool_call_id_));
+      sampling::SamplerState p1 = work;
+      p1.Accept(static_cast<sampling::TokenId>(nl_id_));
+      const bool can_stop_after_1 =
+          p1.AllowsToken(static_cast<sampling::TokenId>(eos_id_));
+      const bool can_parallel_after_1 =
+          !can_parallel_now && tool_call_id_ >= 0 &&
+          p1.AllowsToken(static_cast<sampling::TokenId>(tool_call_id_));
+      bool can_stop_after_2 = false;
+      if (!can_stop_after_1 &&
+          p1.AllowsToken(static_cast<sampling::TokenId>(nl_id_))) {
+        sampling::SamplerState p2 = p1;
+        p2.Accept(static_cast<sampling::TokenId>(nl_id_));
+        can_stop_after_2 =
+            p2.AllowsToken(static_cast<sampling::TokenId>(eos_id_));
+      }
+      if (can_stop_after_1 || can_stop_after_2) {
+        if (can_parallel_now &&
+            logits[static_cast<std::size_t>(tool_call_id_)] >
+                logits[static_cast<std::size_t>(eos_id_)]) {
+          return tool_call_id_;
+        }
+        if (can_parallel_after_1 &&
+            logits[static_cast<std::size_t>(tool_call_id_)] >
+                logits[static_cast<std::size_t>(eos_id_)]) {
+          work = std::move(p1);
+          if (consumed_virtual_nl) *consumed_virtual_nl = true;
+          return tool_call_id_;
+        }
+        return eos_id_;
+      }
+    }
+    return static_cast<std::int32_t>(work.Sample(logits));
+  }
+
   TextDecodeSelection Select(NemoChonkRunnerState& nc,
-                             sampling::SamplerState& sampler) const {
+                             sampling::SamplerState& sampler,
+                             bool* consumed_virtual_nl = nullptr) const {
     const auto& logits = nc.session().LastLogits();
     if (logits.size() != model_->config().vocab_size) {
       throw std::runtime_error("nemochonk token selection has no logits");
     }
-    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    const auto token = SampleToken(sampler, logits, consumed_virtual_nl);
     const bool stop = nc.stop_at_eos() && IsStopToken(token);
     return {.stop = stop,
             .token = static_cast<TextRunnerToken>(token),
@@ -834,6 +908,8 @@ private:
   std::int32_t tool_call_id_{-1};
   std::int32_t img_id_{-1};
   std::int32_t img_end_id_{-1};
+  std::int32_t nl_id_{-1};
+  std::int32_t probe_alpha_id_{-1};
   cache::Identity component_identity_;
 };
 
