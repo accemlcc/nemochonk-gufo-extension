@@ -250,6 +250,22 @@ std::unique_ptr<ForwardEngine> ForwardEngine::Create(const Model& model,
     return nullptr;
   }
 
+  if (model.dense_quant() != DenseQuantMode::kBf16) {
+    std::size_t max_dense_elems = std::max<std::size_t>({
+        max_ff * cfg.d_model,
+        gdp_k * cfg.d_model,
+        mqa_q * cfg.d_model,
+        static_cast<std::size_t>(2) * cfg.d_model * cfg.d_model,
+    });
+    for (std::uint32_t ff : cfg.n_ff) {
+      max_dense_elems =
+          std::max(max_dense_elems, static_cast<std::size_t>(ff) * cfg.d_model);
+    }
+    if (!alloc_buf(&eng->d_w_bf16_scratch_, max_dense_elems)) {
+      return nullptr;
+    }
+  }
+
   // Per-token GDP rollback buffers for VerifyTokens (kMaxVerifyTokens x 32 layers)
   eng->d_step_conv_.resize(cfg.n_gdp_layers, nullptr);
   eng->d_step_ssm_.resize(cfg.n_gdp_layers, nullptr);
@@ -283,26 +299,29 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
 
   // Q, K, V, and Lightning Indexer K projections (fused into 1 launch for N <= 5!)
   if (n_tokens <= 5) {
-    kernels::MultiBf16Proj mp{};
+    kernels::MultiDenseProj mp{};
     mp.count = 4;
     mp.w[0] = L.wq;     mp.y[0] = d_q_;     mp.out_dim[0] = q_dim;
     mp.w[1] = L.wk;     mp.y[1] = d_k_;     mp.out_dim[1] = kv_dim;
     mp.w[2] = L.wv;     mp.y[2] = d_v_;     mp.out_dim[2] = kv_dim;
     mp.w[3] = L.idx_k;  mp.y[3] = d_idx_k_; mp.out_dim[3] = idx_d;
-    if (!kernels::LaunchBf16MultiLinear(mp, d_x_norm, n_tokens, D, stream_)) {
+    if (!kernels::LaunchDenseMultiLinear(mp, d_x_norm, n_tokens, D, stream_)) {
       if (error) *error = "nemochonk: MQA fused QKV+idxK failed";
       return false;
     }
   } else {
-    if (!kernels::LaunchBf16Linear(hipblas_, L.wq, d_x_norm, d_q_, d_bf16_tmp_,
-                                   n_tokens, D, q_dim, false, stream_) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.wk, d_x_norm, d_k_, d_bf16_tmp_,
-                                   n_tokens, D, kv_dim, false, stream_) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.wv, d_x_norm, d_v_, d_bf16_tmp_,
-                                   n_tokens, D, kv_dim, false, stream_) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.idx_k, d_x_norm, d_idx_k_,
-                                   d_bf16_tmp_, n_tokens, D, idx_d, false,
-                                   stream_)) {
+    if (!kernels::LaunchDenseLinear(hipblas_, L.wq, d_x_norm, d_q_, d_bf16_tmp_,
+                                    d_w_bf16_scratch_, n_tokens, D, q_dim,
+                                    false, stream_) ||
+        !kernels::LaunchDenseLinear(hipblas_, L.wk, d_x_norm, d_k_, d_bf16_tmp_,
+                                    d_w_bf16_scratch_, n_tokens, D, kv_dim,
+                                    false, stream_) ||
+        !kernels::LaunchDenseLinear(hipblas_, L.wv, d_x_norm, d_v_, d_bf16_tmp_,
+                                    d_w_bf16_scratch_, n_tokens, D, kv_dim,
+                                    false, stream_) ||
+        !kernels::LaunchDenseLinear(hipblas_, L.idx_k, d_x_norm, d_idx_k_,
+                                    d_bf16_tmp_, d_w_bf16_scratch_, n_tokens, D,
+                                    idx_d, false, stream_)) {
       if (error) *error = "nemochonk: MQA QKV projection failed";
       return false;
     }
@@ -330,9 +349,9 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
     if (!kernels::LaunchLayerNorm(d_x_norm, L.idx_q_norm, L.idx_q_norm_b,
                                   d_idx_qnorm_, n_tokens, D, cfg.ln_eps,
                                   stream_) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.idx_q_b, d_idx_qnorm_, d_idx_q_,
-                                   d_bf16_tmp_, n_tokens, D, idx_h * idx_d,
-                                   false, stream_) ||
+        !kernels::LaunchDenseLinear(hipblas_, L.idx_q_b, d_idx_qnorm_, d_idx_q_,
+                                    d_bf16_tmp_, d_w_bf16_scratch_, n_tokens, D,
+                                    idx_h * idx_d, false, stream_) ||
         !kernels::LaunchF32Linear(hipblas_, L.idx_proj, d_x_norm, d_idx_w_,
                                   n_tokens, D, idx_h, false, stream_)) {
       if (error) *error = "nemochonk: Indexer Q/W projection failed";
@@ -359,8 +378,9 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
                                    pos0, n_tokens,
                                    static_cast<int>(cfg.n_head), kv_dim, top_k,
                                    scale, stream_) ||
-      !kernels::LaunchBf16Linear(hipblas_, L.wo, d_ffn_mid_, d_out, d_bf16_tmp_,
-                                 n_tokens, q_dim, D, false, stream_)) {
+      !kernels::LaunchDenseLinear(hipblas_, L.wo, d_ffn_mid_, d_out,
+                                  d_bf16_tmp_, d_w_bf16_scratch_, n_tokens,
+                                  q_dim, D, false, stream_)) {
     if (error) *error = "nemochonk: MQA attention or Wo failed";
     return false;
   }
@@ -387,9 +407,10 @@ bool ForwardEngine::RunMoeBlock(const LayerWeights& L, const float* d_x_norm,
             d_moe_logits_, L.exp_probs_b, d_moe_ids_, d_moe_wts_, n_tokens, E, K,
             cfg.router_bias_on_logits, cfg.expert_weights_norm,
             cfg.expert_weights_scale, stream_) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.ffn_latent_down, d_routed_norm,
-                                   d_moe_latent_, d_bf16_tmp_, n_tokens, D, Ldim,
-                                   false, stream_)) {
+        !kernels::LaunchDenseLinear(hipblas_, L.ffn_latent_down, d_routed_norm,
+                                    d_moe_latent_, d_bf16_tmp_,
+                                    d_w_bf16_scratch_, n_tokens, D, Ldim, false,
+                                    stream_)) {
       if (error) *error = "nemochonk: MoE router or latent_down failed";
       return false;
     }
@@ -427,19 +448,20 @@ bool ForwardEngine::RunMoeBlock(const LayerWeights& L, const float* d_x_norm,
     const bool fuse_act = (n_tokens <= 5);
     if (!kernels::LaunchRmsNorm(d_moe_lat_out_, L.ffn_routed_norm, d_moe_lat_out_,
                                 n_tokens, Ldim, cfg.rms_eps, stream_) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.ffn_latent_up, d_moe_lat_out_,
-                                   d_out, d_bf16_tmp_, n_tokens, Ldim, D,
-                                   false, stream_) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.ffn_up_shexp, d_x_norm, d_ffn_mid_,
-                                   d_bf16_tmp_, n_tokens, D, FF, false,
-                                   stream_, fuse_act ? cfg.relu_clamp : 0.0f) ||
+        !kernels::LaunchDenseLinear(hipblas_, L.ffn_latent_up, d_moe_lat_out_,
+                                    d_out, d_bf16_tmp_, d_w_bf16_scratch_,
+                                    n_tokens, Ldim, D, false, stream_) ||
+        !kernels::LaunchDenseLinear(hipblas_, L.ffn_up_shexp, d_x_norm,
+                                    d_ffn_mid_, d_bf16_tmp_, d_w_bf16_scratch_,
+                                    n_tokens, D, FF, false, stream_,
+                                    fuse_act ? cfg.relu_clamp : 0.0f) ||
         (!fuse_act &&
          !kernels::LaunchClampedReluSqr(d_ffn_mid_, d_ffn_mid_,
                                         static_cast<std::size_t>(n_tokens) * FF,
                                         cfg.relu_clamp, stream_)) ||
-        !kernels::LaunchBf16Linear(hipblas_, L.ffn_down_shexp, d_ffn_mid_, d_out,
-                                   d_bf16_tmp_, n_tokens, FF, D, true,
-                                   stream_)) {
+        !kernels::LaunchDenseLinear(hipblas_, L.ffn_down_shexp, d_ffn_mid_,
+                                    d_out, d_bf16_tmp_, d_w_bf16_scratch_,
+                                    n_tokens, FF, D, true, stream_)) {
       if (error) *error = "nemochonk: MoE routed_norm/shared expert failed";
       return false;
     }
@@ -530,35 +552,60 @@ bool ForwardEngine::RunChunk(SessionState* state,
       {
         ScopedGpuTimer tm(prof_ ? &prof_->gdp_gemm_ms : nullptr, stream_);
         if (N <= 5) {
-          kernels::MultiBf16Proj mp{};
-          mp.count = 6;
-          mp.w[0] = L.wq;        mp.y[0] = d_q_;     mp.out_dim[0] = gdp_q;
-          mp.w[1] = L.wk;        mp.y[1] = d_k_;     mp.out_dim[1] = gdp_k;
-          mp.w[2] = L.wv;        mp.y[2] = d_v_;     mp.out_dim[2] = gdp_v;
-          mp.w[3] = L.wg;        mp.y[3] = d_g_;     mp.out_dim[3] = gdp_inner;
-          mp.w[4] = L.ssm_alpha; mp.y[4] = d_alpha_; mp.out_dim[4] = static_cast<int>(cfg.ssm_n_group);
-          mp.w[5] = L.ssm_beta;  mp.y[5] = d_beta_;  mp.out_dim[5] = static_cast<int>(cfg.ssm_householder_count * cfg.ssm_n_group);
-          if (!kernels::LaunchBf16MultiLinear(mp, d_cur_, N, D, stream_)) {
-            if (error) *error = "nemochonk: GDP fused projections failed";
-            return false;
+          if (L.wq.kind == L.ssm_alpha.kind) {
+            kernels::MultiDenseProj mp{};
+            mp.count = 6;
+            mp.w[0] = L.wq;        mp.y[0] = d_q_;     mp.out_dim[0] = gdp_q;
+            mp.w[1] = L.wk;        mp.y[1] = d_k_;     mp.out_dim[1] = gdp_k;
+            mp.w[2] = L.wv;        mp.y[2] = d_v_;     mp.out_dim[2] = gdp_v;
+            mp.w[3] = L.wg;        mp.y[3] = d_g_;     mp.out_dim[3] = gdp_inner;
+            mp.w[4] = L.ssm_alpha; mp.y[4] = d_alpha_; mp.out_dim[4] = static_cast<int>(cfg.ssm_n_group);
+            mp.w[5] = L.ssm_beta;  mp.y[5] = d_beta_;  mp.out_dim[5] = static_cast<int>(cfg.ssm_householder_count * cfg.ssm_n_group);
+            if (!kernels::LaunchDenseMultiLinear(mp, d_cur_, N, D, stream_)) {
+              if (error) *error = "nemochonk: GDP fused projections failed";
+              return false;
+            }
+          } else {
+            kernels::MultiDenseProj mp_main{};
+            mp_main.count = 4;
+            mp_main.w[0] = L.wq; mp_main.y[0] = d_q_; mp_main.out_dim[0] = gdp_q;
+            mp_main.w[1] = L.wk; mp_main.y[1] = d_k_; mp_main.out_dim[1] = gdp_k;
+            mp_main.w[2] = L.wv; mp_main.y[2] = d_v_; mp_main.out_dim[2] = gdp_v;
+            mp_main.w[3] = L.wg; mp_main.y[3] = d_g_; mp_main.out_dim[3] = gdp_inner;
+            kernels::MultiDenseProj mp_ab{};
+            mp_ab.count = 2;
+            mp_ab.w[0] = L.ssm_alpha; mp_ab.y[0] = d_alpha_; mp_ab.out_dim[0] = static_cast<int>(cfg.ssm_n_group);
+            mp_ab.w[1] = L.ssm_beta;  mp_ab.y[1] = d_beta_;  mp_ab.out_dim[1] = static_cast<int>(cfg.ssm_householder_count * cfg.ssm_n_group);
+            if (!kernels::LaunchDenseMultiLinear(mp_main, d_cur_, N, D,
+                                                 stream_) ||
+                !kernels::LaunchDenseMultiLinear(mp_ab, d_cur_, N, D,
+                                                 stream_)) {
+              if (error) *error = "nemochonk: GDP split fused projections failed";
+              return false;
+            }
           }
         } else {
-          if (!kernels::LaunchBf16Linear(hipblas_, L.wq, d_cur_, d_q_, d_bf16_tmp_,
-                                         N, D, gdp_q, false, stream_) ||
-              !kernels::LaunchBf16Linear(hipblas_, L.wk, d_cur_, d_k_, d_bf16_tmp_,
-                                         N, D, gdp_k, false, stream_) ||
-              !kernels::LaunchBf16Linear(hipblas_, L.wv, d_cur_, d_v_, d_bf16_tmp_,
-                                         N, D, gdp_v, false, stream_) ||
-              !kernels::LaunchBf16Linear(hipblas_, L.ssm_alpha, d_cur_, d_alpha_,
-                                         d_bf16_tmp_, N, D,
-                                         static_cast<int>(cfg.ssm_n_group), false,
-                                         stream_) ||
-              !kernels::LaunchBf16Linear(
-                  hipblas_, L.ssm_beta, d_cur_, d_beta_, d_bf16_tmp_, N, D,
+          if (!kernels::LaunchDenseLinear(hipblas_, L.wq, d_cur_, d_q_,
+                                          d_bf16_tmp_, d_w_bf16_scratch_, N, D,
+                                          gdp_q, false, stream_) ||
+              !kernels::LaunchDenseLinear(hipblas_, L.wk, d_cur_, d_k_,
+                                          d_bf16_tmp_, d_w_bf16_scratch_, N, D,
+                                          gdp_k, false, stream_) ||
+              !kernels::LaunchDenseLinear(hipblas_, L.wv, d_cur_, d_v_,
+                                          d_bf16_tmp_, d_w_bf16_scratch_, N, D,
+                                          gdp_v, false, stream_) ||
+              !kernels::LaunchDenseLinear(
+                  hipblas_, L.ssm_alpha, d_cur_, d_alpha_, d_bf16_tmp_,
+                  d_w_bf16_scratch_, N, D, static_cast<int>(cfg.ssm_n_group),
+                  false, stream_) ||
+              !kernels::LaunchDenseLinear(
+                  hipblas_, L.ssm_beta, d_cur_, d_beta_, d_bf16_tmp_,
+                  d_w_bf16_scratch_, N, D,
                   static_cast<int>(cfg.ssm_householder_count * cfg.ssm_n_group),
                   false, stream_) ||
-              !kernels::LaunchBf16Linear(hipblas_, L.wg, d_cur_, d_g_, d_bf16_tmp_,
-                                         N, D, gdp_inner, false, stream_)) {
+              !kernels::LaunchDenseLinear(hipblas_, L.wg, d_cur_, d_g_,
+                                          d_bf16_tmp_, d_w_bf16_scratch_, N, D,
+                                          gdp_inner, false, stream_)) {
             if (error) *error = "nemochonk: GDP projections failed";
             return false;
           }
@@ -589,9 +636,9 @@ bool ForwardEngine::RunChunk(SessionState* state,
       }
       {
         ScopedGpuTimer tm(prof_ ? &prof_->gdp_gemm_ms : nullptr, stream_);
-        if (!kernels::LaunchBf16Linear(hipblas_, L.wo, d_gdp_out_, d_upd_,
-                                       d_bf16_tmp_, N, gdp_inner, D, false,
-                                       stream_)) {
+        if (!kernels::LaunchDenseLinear(hipblas_, L.wo, d_gdp_out_, d_upd_,
+                                        d_bf16_tmp_, d_w_bf16_scratch_, N,
+                                        gdp_inner, D, false, stream_)) {
           if (error) *error = "nemochonk: GDP wo failed";
           return false;
         }
@@ -633,15 +680,17 @@ bool ForwardEngine::RunChunk(SessionState* state,
       ScopedGpuTimer tm(prof_ ? &prof_->dense_ffn_ms : nullptr, stream_);
       const int n_ff = static_cast<int>(cfg.n_ff[il]);
       const bool fuse_act = (N <= 5);
-      if (!kernels::LaunchBf16Linear(hipblas_, L.ffn_up, d_cur_, d_ffn_mid_,
-                                     d_bf16_tmp_, N, D, n_ff, false, stream_,
-                                     fuse_act ? cfg.relu_clamp : 0.0f) ||
+      if (!kernels::LaunchDenseLinear(hipblas_, L.ffn_up, d_cur_, d_ffn_mid_,
+                                      d_bf16_tmp_, d_w_bf16_scratch_, N, D,
+                                      n_ff, false, stream_,
+                                      fuse_act ? cfg.relu_clamp : 0.0f) ||
           (!fuse_act &&
            !kernels::LaunchClampedReluSqr(
                d_ffn_mid_, d_ffn_mid_, static_cast<std::size_t>(N) * n_ff,
                cfg.relu_clamp, stream_)) ||
-          !kernels::LaunchBf16Linear(hipblas_, L.ffn_down, d_ffn_mid_, d_upd_,
-                                     d_bf16_tmp_, N, n_ff, D, false, stream_)) {
+          !kernels::LaunchDenseLinear(hipblas_, L.ffn_down, d_ffn_mid_, d_upd_,
+                                      d_bf16_tmp_, d_w_bf16_scratch_, N, n_ff,
+                                      D, false, stream_)) {
         if (error) *error = "nemochonk: dense FFN failed";
         return false;
       }
@@ -687,10 +736,10 @@ bool ForwardEngine::RunChunk(SessionState* state,
     const int n_out = all_logits ? N : 1;
     const float* h_src =
         all_logits ? d_cur_ : (d_cur_ + static_cast<std::size_t>(N - 1) * D);
-    if (!kernels::LaunchBf16Linear(hipblas_, model_.output(), h_src,
-                                   d_logits_out, d_bf16_tmp_, n_out, D,
-                                   static_cast<int>(cfg.vocab_size), false,
-                                   stream_)) {
+    if (!kernels::LaunchDenseLinear(hipblas_, model_.output(), h_src,
+                                    d_logits_out, d_bf16_tmp_, nullptr, n_out,
+                                    D, static_cast<int>(cfg.vocab_size), false,
+                                    stream_)) {
       if (error) *error = "nemochonk: output lm_head failed";
       return false;
     }
@@ -838,8 +887,9 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
   if (!kernels::LaunchMtpConcatNorms(d_cur_, L.enorm, d_h_in, L.hnorm,
                                      d_mtp_concat_, N, D, cfg.rms_eps,
                                      stream_) ||
-      !kernels::LaunchBf16Linear(hipblas_, L.eh_proj, d_mtp_concat_, d_mtp_x_,
-                                 d_bf16_tmp_, N, 2 * D, D, false, stream_) ||
+      !kernels::LaunchDenseLinear(hipblas_, L.eh_proj, d_mtp_concat_, d_mtp_x_,
+                                  d_bf16_tmp_, d_w_bf16_scratch_, N, 2 * D, D,
+                                  false, stream_) ||
       !kernels::LaunchRmsNorm(d_mtp_x_, L.attn_norm, d_cur_, N, D, cfg.rms_eps,
                               stream_) ||
       !RunMqaBlock(L, d_cur_, state->mtp_k_cache, state->mtp_v_cache,
@@ -885,10 +935,10 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
     const int n_out = all_logits ? N : 1;
     const float* h_src =
         all_logits ? d_cur_ : (d_cur_ + static_cast<std::size_t>(N - 1) * D);
-    if (!kernels::LaunchBf16Linear(hipblas_, model_.output(), h_src, d_logits_,
-                                   d_bf16_tmp_, n_out, D,
-                                   static_cast<int>(cfg.vocab_size), false,
-                                   stream_)) {
+    if (!kernels::LaunchDenseLinear(hipblas_, model_.output(), h_src, d_logits_,
+                                    d_bf16_tmp_, nullptr, n_out, D,
+                                    static_cast<int>(cfg.vocab_size), false,
+                                    stream_)) {
       if (error) *error = "nemochonk: MTP lm_head failed";
       return false;
     }
@@ -933,8 +983,9 @@ bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
       !kernels::LaunchMtpConcatNorms(d_cur_, L.enorm, d_h_in, L.hnorm,
                                      d_mtp_concat_, 1, D, cfg.rms_eps,
                                      stream_) ||
-      !kernels::LaunchBf16Linear(hipblas_, L.eh_proj, d_mtp_concat_, d_mtp_x_,
-                                 d_bf16_tmp_, 1, 2 * D, D, false, stream_) ||
+      !kernels::LaunchDenseLinear(hipblas_, L.eh_proj, d_mtp_concat_, d_mtp_x_,
+                                  d_bf16_tmp_, d_w_bf16_scratch_, 1, 2 * D, D,
+                                  false, stream_) ||
       !kernels::LaunchRmsNorm(d_mtp_x_, L.attn_norm, d_cur_, 1, D, cfg.rms_eps,
                               stream_) ||
       !RunMqaBlock(L, d_cur_, state->mtp_k_cache, state->mtp_v_cache,
@@ -978,10 +1029,10 @@ bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
       (q4_head.qs != nullptr && q4_head.scales != nullptr)
           ? kernels::LaunchQ4Gemv1(q4_head, d_cur_, d_logits_, D,
                                    static_cast<int>(cfg.vocab_size), stream_)
-          : kernels::LaunchBf16Linear(hipblas_, model_.output(), d_cur_,
-                                      d_logits_, d_bf16_tmp_, 1, D,
-                                      static_cast<int>(cfg.vocab_size), false,
-                                      stream_);
+          : kernels::LaunchDenseLinear(hipblas_, model_.output(), d_cur_,
+                                       d_logits_, d_bf16_tmp_, nullptr, 1, D,
+                                       static_cast<int>(cfg.vocab_size), false,
+                                       stream_);
   if (!lm_ok ||
       !kernels::LaunchArgmaxConfidence(d_logits_,
                                        static_cast<int>(cfg.vocab_size),

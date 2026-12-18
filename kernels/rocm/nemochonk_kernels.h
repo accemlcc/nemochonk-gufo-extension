@@ -24,15 +24,62 @@ struct Mxfp4SoA {
   const std::uint8_t* scales{nullptr};
 };
 
-// Symmetric 4-bit SoA (32 elems/block: 16B split-half nibbles + FP16 scale)
-// used exclusively as a fast shadow lm_head for MTP greedy drafting!
+// Symmetric 4-bit SoA (32 elems/block: 16B split-half nibbles + FP16 scale).
 struct Q4SoA {
   std::uint8_t* qs{nullptr};
   std::uint16_t* scales{nullptr};
 };
 
+// Symmetric 8-bit SoA (32 elems/block: 32B signed int8 + FP16 scale).
+struct Q8SoA {
+  std::int8_t* qs{nullptr};
+  std::uint16_t* scales{nullptr};
+};
+
+// Unified dense projection weight (BF16, on-the-fly Q8_0 SoA, or Q4_0 SoA).
+struct DenseWeight {
+  enum class Kind : std::uint8_t { kBf16 = 0, kQ8SoA = 1, kQ4SoA = 2 };
+  Kind kind{Kind::kBf16};
+  const std::uint16_t* bf16{nullptr};
+  Q8SoA q8{};
+  Q4SoA q4{};
+
+  [[nodiscard]] explicit operator bool() const noexcept {
+    if (kind == Kind::kBf16) return bf16 != nullptr;
+    if (kind == Kind::kQ8SoA) return q8.qs != nullptr && q8.scales != nullptr;
+    return q4.qs != nullptr && q4.scales != nullptr;
+  }
+  static DenseWeight FromBf16(const std::uint16_t* p) noexcept {
+    DenseWeight w;
+    w.kind = Kind::kBf16;
+    w.bf16 = p;
+    return w;
+  }
+  static DenseWeight FromQ8(Q8SoA p) noexcept {
+    DenseWeight w;
+    w.kind = Kind::kQ8SoA;
+    w.q8 = p;
+    return w;
+  }
+  static DenseWeight FromQ4(Q4SoA p) noexcept {
+    DenseWeight w;
+    w.kind = Kind::kQ4SoA;
+    w.q4 = p;
+    return w;
+  }
+};
+
 bool LaunchQuantizeBf16ToQ4SoA(const std::uint16_t* w_bf16, Q4SoA dst,
                                int out_dim, int in_dim, hipStream_t stream);
+
+bool LaunchQuantizeBf16ToQ8SoA(const std::uint16_t* w_bf16, Q8SoA dst,
+                               int out_dim, int in_dim, hipStream_t stream);
+
+bool LaunchDequantQ8ToBf16(Q8SoA src, std::uint16_t* dst_bf16, int out_dim,
+                           int in_dim, hipStream_t stream);
+
+bool LaunchDequantQ4ToBf16(Q4SoA src, std::uint16_t* dst_bf16, int out_dim,
+                           int in_dim, hipStream_t stream);
 
 bool LaunchQ4Gemv1(Q4SoA w_q4, const float* x, float* y, int in_dim,
                    int out_dim, hipStream_t stream);
@@ -58,6 +105,15 @@ bool LaunchBf16Linear(void* hipblas_handle, const std::uint16_t* w_bf16,
                       int n_tokens, int in_dim, int out_dim, bool add_to_y,
                       hipStream_t stream, float relu_clamp = 0.0f);
 
+// Unified dense linear (BF16 / Q8_0 SoA / Q4_0 SoA).
+// For n_tokens <= 8 uses native BF16/Q8/Q4 GEMV; for n_tokens > 8 dequantizes
+// Q8/Q4 into w_bf16_scratch and dispatches auto-tuned hipBLASLt BF16 GEMM!
+bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
+                       float* y, std::uint16_t* x_bf16_scratch,
+                       std::uint16_t* w_bf16_scratch, int n_tokens, int in_dim,
+                       int out_dim, bool add_to_y, hipStream_t stream,
+                       float relu_clamp = 0.0f);
+
 // Fused multi-output BF16 GEMV for small-batch decode/verify (n_tokens <= 5):
 // reads x [n_tokens, in_dim] ONCE across up to 6 weight matrices in one launch!
 struct MultiBf16Proj {
@@ -70,6 +126,17 @@ struct MultiBf16Proj {
 
 bool LaunchBf16MultiLinear(const MultiBf16Proj& proj, const float* x,
                            int n_tokens, int in_dim, hipStream_t stream);
+
+struct MultiDenseProj {
+  static constexpr int kMaxOutputs = 6;
+  int count{0};
+  DenseWeight w[kMaxOutputs]{};
+  float* y[kMaxOutputs]{};
+  int out_dim[kMaxOutputs]{};
+};
+
+bool LaunchDenseMultiLinear(const MultiDenseProj& proj, const float* x,
+                            int n_tokens, int in_dim, hipStream_t stream);
 
 // F32 weight matrix W [out_dim, in_dim] * x [n_tokens, in_dim] -> y [n_tokens, out_dim].
 bool LaunchF32Linear(void* hipblas_handle, const float* w_f32, const float* x,

@@ -14,34 +14,69 @@ using namespace gufo::models::nemochonk;
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
-    std::fprintf(stderr,
-                 "Usage: %s <model.gguf> [prompt] [max_new_tokens=64]\n",
-                 argv[0]);
+    std::fprintf(
+        stderr,
+        "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--bench|--profile|prompt] [max_new_tokens=64]\n",
+        argv[0]);
     return 2;
   }
   const std::string model_path = argv[1];
-  const bool bench_mode = (argc >= 3 && std::string(argv[2]) == "--bench");
-  const bool profile_mode = (argc >= 3 && std::string(argv[2]) == "--profile");
-  const std::string user_prompt =
-      (!bench_mode && !profile_mode && argc >= 3)
-          ? argv[2]
-          : "Write a complete, well-commented C++20 implementation of an LRU cache using std::list and std::unordered_map with get, put, and erase methods.";
-  const int max_new = argc >= 4 ? std::atoi(argv[3]) : (bench_mode ? 128 : 64);
+  DenseQuantMode quant_mode = DenseQuantMode::kBf16;
+  const char* quant_name = "bf16";
+  bool bench_mode = false;
+  bool profile_mode = false;
+  std::vector<std::string> pos_args;
+  for (int i = 2; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--quant" && i + 1 < argc) {
+      const std::string q = argv[++i];
+      if (q == "bf16") {
+        quant_mode = DenseQuantMode::kBf16;
+        quant_name = "bf16";
+      } else if (q == "q8") {
+        quant_mode = DenseQuantMode::kQ8;
+        quant_name = "q8";
+      } else if (q == "q4") {
+        quant_mode = DenseQuantMode::kQ4;
+        quant_name = "q4";
+      } else {
+        std::fprintf(stderr, "Unknown --quant: %s (expected bf16|q8|q4)\n",
+                     q.c_str());
+        return 2;
+      }
+    } else if (a == "--bench") {
+      bench_mode = true;
+    } else if (a == "--profile") {
+      profile_mode = true;
+    } else {
+      pos_args.push_back(a);
+    }
+  }
+  std::string user_prompt =
+      "Write a complete, well-commented C++20 implementation of an LRU cache using std::list and std::unordered_map with get, put, and erase methods.";
+  int max_new = bench_mode ? 128 : 64;
+  if (!bench_mode && !profile_mode) {
+    if (!pos_args.empty()) user_prompt = pos_args[0];
+    if (pos_args.size() >= 2) max_new = std::atoi(pos_args[1].c_str());
+  } else {
+    if (!pos_args.empty()) max_new = std::atoi(pos_args[0].c_str());
+  }
 
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
-  auto model = Model::Load(model_path, &err);
+  auto model = Model::Load(model_path, &err, quant_mode);
   if (!model) {
     std::fprintf(stderr, "Model::Load failed: %s\n", err.c_str());
     return 1;
   }
   const auto t1 = std::chrono::steady_clock::now();
-  std::printf("Loaded %s (%.2f GiB) in %.2f s | layers=%u (GDP=%u MQA=%u) mtp=%d\n",
-              model_path.c_str(),
-              double(model->weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
-              std::chrono::duration<double>(t1 - t0).count(),
-              model->config().n_layer, model->config().n_gdp_layers,
-              model->config().n_mqa_layers, model->has_mtp() ? 1 : 0);
+  std::printf(
+      "Loaded %s (%.2f GiB, dense_quant=%s) in %.2f s | layers=%u (GDP=%u MQA=%u) mtp=%d\n",
+      model_path.c_str(),
+      double(model->weight_bytes()) / (1024.0 * 1024.0 * 1024.0), quant_name,
+      std::chrono::duration<double>(t1 - t0).count(), model->config().n_layer,
+      model->config().n_gdp_layers, model->config().n_mqa_layers,
+      model->has_mtp() ? 1 : 0);
 
   auto engine = std::shared_ptr<ForwardEngine>(
       ForwardEngine::Create(*model, 4096, &err));

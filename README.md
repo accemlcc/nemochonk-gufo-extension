@@ -25,9 +25,11 @@ Measured on `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`56.19 GiB` resident GP
 | Prompt prefill (`pp512`, trunk only) | **751.3 tok/s** | 681.5 ms — auto-tuned `hipBLASLt` + RDNA 3.5 WMMA grouped MXFP4 MoE |
 | Prompt prefill (`pp512`, MTP sync on) | **720.8 tok/s** | 710.3 ms (3.75× faster than initial baseline) |
 | Prompt prefill (`pp1024`, MTP sync on) | **770.9 tok/s** | 1328.4 ms (`kMaxPrefillChunk = 1024`, BF16 MoE mid buffer) |
-| Decode (`--speculative off`) | **19.2–19.6 tok/s** | 51.0–52.0 ms/tok (~78% of Strix Halo 234 GB/s LPDDR5X ceiling) |
-| Decode (`--speculative mtp --mtp-drafts 3`, probe) | **35.32 tok/s** | `cf=0.50`, 71.2% acceptance, 2.67 tok/round (`draft=9.1 ms`, `ver=61.4 ms`, `keep=1.9 ms`) |
-| Live `gufo serve llm` (`--speculative mtp --mtp-drafts 3`) | **33.6–38.6 tok/s** | Coding (`256` tok): **36.9 tok/s** (`67.1%` acc); Reasoning: **33.6 tok/s**; Tools: **38.6 tok/s** |
+| Decode (`--speculative off`, `--dense-quant bf16`) | **19.2–19.9 tok/s** | 51.0–52.0 ms/tok (`56.19 GiB` weights) |
+| Decode (`--speculative mtp --mtp-drafts 3`, `--dense-quant bf16`) | **35.32 tok/s** | `cf=0.50`, 71.2% acceptance, 2.67 tok/round |
+| On-the-fly `--dense-quant q8` (`52.50 GiB`, `-3.7 GiB`) | **28.6 / 46.77 tok/s** | no-MTP (`31.4` boost) / MTP `d=3 cf=0.50`; `pp1024`: **738.3 tok/s** |
+| On-the-fly `--dense-quant q4` hybrid (`51.11 GiB`, `-5.1 GiB`) | **36.3 / 49.45 tok/s** | no-MTP (`41.4` boost) / MTP `d=4 cf=0.65` (`48.1` at `d=3`); `pp1024`: **740.3 tok/s** |
+| Live `gufo serve llm` (`--speculative mtp --mtp-drafts 3`, `bf16`) | **33.6–38.6 tok/s** | Coding (`256` tok): **36.9 tok/s** (`67.1%` acc); Reasoning: **33.6 tok/s**; Tools: **38.6 tok/s** |
 | Long context (`4815` tokens > `2048` sparse threshold) | **PASS** | Exact needle retrieval via Lightning Indexer + GPU Radix Top-2048 + Sparse MQA |
 | Component RAM prefix cache restore | **0.88 ms** | `4096` cached tokens on `4815`-token multi-turn follow-up: `36.39 s → 5.64 s` |
 | Pixtral Vision (`mmproj` BF16) | **1.81 s / 4.84 s** | Synthetic PNG (`111` prompt tok) / real JPEG (`276` prompt tok) |
@@ -77,6 +79,7 @@ gufo serve llm \
 
 - `--mtp-drafts <1..7>`: Maximum tokens proposed per embedded MTP (`blk.40`) step (default `3`; confidence cutoff `0.50`).
 - `--reasoning-effort <low|high|max>`: Default `reasoning_effort` in `[MODEL_SETTINGS]` when the request does not specify one (default `high`).
+- `--dense-quant <bf16|q8|q4>`: On-the-fly GPU quantization of the BF16 dense projections at model load time (default `bf16`). `q8` quantizes all BF16 projections + `output.weight` to Q8_0 SoA (`-3.7 GiB`, ~lossless); `q4` uses a hybrid layout (large GDP/FFN/shared-expert matrices in Q4_0 SoA, sensitive MQA/latent/`ssm_alpha`/`ssm_beta`/`eh_proj`/`output.weight` in Q8_0 SoA, `-5.1 GiB`). Prefill (`N > 8`) dequantizes on the fly into a shared scratch buffer and runs auto-tuned `hipBLASLt` BF16 GEMM.
 
 ### One-shot CLI Prompt
 

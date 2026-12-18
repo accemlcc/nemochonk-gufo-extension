@@ -73,6 +73,12 @@ struct Config {
   }
 };
 
+enum class DenseQuantMode : std::uint8_t {
+  kBf16 = 0,  // Original BF16 dense projections (~8.45 GB/tok)
+  kQ8 = 1,    // On-the-fly Q8_0 SoA on all BF16 projections + lm_head (~4.49 GB/tok)
+  kQ4 = 2,    // On-the-fly Q4_0 SoA on GDP/Dense/Shared + Q8_0 on MQA/Latent/lm_head (~2.65 GB/tok)
+};
+
 struct LayerWeights {
   bool is_gdp{false};
   bool has_ffn{false};
@@ -84,14 +90,14 @@ struct LayerWeights {
   const float* hc_attn_write{nullptr};
   const float* hc_attn_mix{nullptr};
 
-  const std::uint16_t* wq{nullptr};
-  const std::uint16_t* wk{nullptr};
-  const std::uint16_t* wv{nullptr};
-  const std::uint16_t* wo{nullptr};
+  kernels::DenseWeight wq{};
+  kernels::DenseWeight wk{};
+  kernels::DenseWeight wv{};
+  kernels::DenseWeight wo{};
 
-  const std::uint16_t* wg{nullptr};
-  const std::uint16_t* ssm_alpha{nullptr};
-  const std::uint16_t* ssm_beta{nullptr};
+  kernels::DenseWeight wg{};
+  kernels::DenseWeight ssm_alpha{};
+  kernels::DenseWeight ssm_beta{};
   const float* ssm_conv1d{nullptr};
   const float* ssm_a{nullptr};
   const float* ssm_dt_b{nullptr};
@@ -101,8 +107,8 @@ struct LayerWeights {
   const float* idx_q_norm_b{nullptr};
   const float* idx_k_norm{nullptr};
   const float* idx_k_norm_b{nullptr};
-  const std::uint16_t* idx_q_b{nullptr};
-  const std::uint16_t* idx_k{nullptr};
+  kernels::DenseWeight idx_q_b{};
+  kernels::DenseWeight idx_k{};
   const float* idx_proj{nullptr};
 
   const float* ffn_norm{nullptr};
@@ -110,22 +116,22 @@ struct LayerWeights {
   const float* hc_ffn_write{nullptr};
   const float* hc_ffn_mix{nullptr};
 
-  const std::uint16_t* ffn_up{nullptr};
-  const std::uint16_t* ffn_down{nullptr};
+  kernels::DenseWeight ffn_up{};
+  kernels::DenseWeight ffn_down{};
 
   const float* hc_moe_read{nullptr};
   const float* ffn_pre_exp_norm{nullptr};
   const float* ffn_gate_inp{nullptr};
   const float* exp_probs_b{nullptr};
   const float* ffn_routed_norm{nullptr};
-  const std::uint16_t* ffn_latent_down{nullptr};
-  const std::uint16_t* ffn_latent_up{nullptr};
-  const std::uint16_t* ffn_up_shexp{nullptr};
-  const std::uint16_t* ffn_down_shexp{nullptr};
+  kernels::DenseWeight ffn_latent_down{};
+  kernels::DenseWeight ffn_latent_up{};
+  kernels::DenseWeight ffn_up_shexp{};
+  kernels::DenseWeight ffn_down_shexp{};
   kernels::Mxfp4SoA ffn_up_exps{};
   kernels::Mxfp4SoA ffn_down_exps{};
 
-  const std::uint16_t* eh_proj{nullptr};
+  kernels::DenseWeight eh_proj{};
   const float* enorm{nullptr};
   const float* hnorm{nullptr};
   const float* shared_head_norm{nullptr};
@@ -155,13 +161,17 @@ public:
   Model& operator=(const Model&) = delete;
 
   [[nodiscard]] static std::unique_ptr<Model> Load(
-      const std::filesystem::path& gguf_path, std::string* error);
+      const std::filesystem::path& gguf_path, std::string* error,
+      DenseQuantMode dense_quant = DenseQuantMode::kBf16);
 
   [[nodiscard]] const Config& config() const noexcept { return config_; }
   [[nodiscard]] const Tokenizer& tokenizer() const noexcept {
     return *tokenizer_;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
+  [[nodiscard]] DenseQuantMode dense_quant() const noexcept {
+    return dense_quant_;
+  }
   [[nodiscard]] std::size_t weight_bytes() const noexcept {
     return weight_bytes_;
   }
@@ -169,7 +179,7 @@ public:
   [[nodiscard]] const std::uint16_t* tok_embd() const noexcept {
     return tok_embd_;
   }
-  [[nodiscard]] const std::uint16_t* output() const noexcept { return output_; }
+  [[nodiscard]] kernels::DenseWeight output() const noexcept { return output_; }
   [[nodiscard]] kernels::Q4SoA output_draft_q4() const noexcept {
     return output_draft_q4_;
   }
@@ -194,9 +204,10 @@ private:
   std::vector<void*> owned_allocs_;
   std::size_t weight_bytes_{0};
   bool has_mtp_{false};
+  DenseQuantMode dense_quant_{DenseQuantMode::kBf16};
 
   const std::uint16_t* tok_embd_{nullptr};
-  const std::uint16_t* output_{nullptr};
+  kernels::DenseWeight output_{};
   kernels::Q4SoA output_draft_q4_{};
   const float* output_norm_{nullptr};
   const float* hc_head_read_{nullptr};
@@ -367,6 +378,7 @@ private:
   float* d_mtp_x_{nullptr};
   float* d_mtp_res_{nullptr};
   std::uint16_t* d_bf16_tmp_{nullptr};
+  std::uint16_t* d_w_bf16_scratch_{nullptr};
   float* d_logits_{nullptr};
   int max_logits_tokens_{kMaxVerifyTokens};
 

@@ -60,6 +60,20 @@
         "nemochonk"
       ],
       "help": "Default reasoning_effort in [MODEL_SETTINGS]: low, high, or max (default high)"
+    },
+    {
+      "name": "--dense-quant",
+      "type": "string",
+      "commands": [
+        "serve",
+        "prompt",
+        "chat",
+        "bench"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "On-the-fly GPU quantization for BF16 dense projections: bf16, q8, or q4 (default bf16)"
     }
   ],
   "targets": {

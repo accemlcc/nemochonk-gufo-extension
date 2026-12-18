@@ -139,6 +139,10 @@ bool ParseConfig(const core::GgufReader& r, Config* cfg, std::string* error) {
 struct DenseUpload {
   const core::GgufTensorInfo* info{nullptr};
   const void** dst_ptr{nullptr};
+  kernels::DenseWeight* dst_dw{nullptr};
+  kernels::DenseWeight::Kind target_kind{kernels::DenseWeight::Kind::kBf16};
+  bool is_output_head{false};
+  void* temp_bf16{nullptr};
 };
 
 struct Mxfp4Upload {
@@ -165,7 +169,34 @@ bool QueueTyped(const core::GgufReader& r, const std::string& name,
     }
     return false;
   }
-  list->push_back({t, dst});
+  list->push_back({t, dst, nullptr, kernels::DenseWeight::Kind::kBf16, false,
+                   nullptr});
+  return true;
+}
+
+bool QueueDenseWeight(const core::GgufReader& r, const std::string& name,
+                      bool required, kernels::DenseWeight::Kind target_kind,
+                      bool is_output_head, std::vector<DenseUpload>* list,
+                      kernels::DenseWeight* dst, std::string* error) {
+  const auto* t = r.FindTensor(name);
+  if (t == nullptr) {
+    if (!required) return true;
+    if (error) *error = "nemochonk: missing required tensor " + name;
+    return false;
+  }
+  if (!t->sized || t->type != core::GgmlType::kBF16) {
+    if (error) {
+      *error = "nemochonk: tensor " + name + " has type " +
+               std::string(core::ToString(t->type)) + " (expected BF16)";
+    }
+    return false;
+  }
+  auto eff_kind = target_kind;
+  if (eff_kind != kernels::DenseWeight::Kind::kBf16 &&
+      (t->dimensions.size() < 2 || (t->dimensions[0] % 32u) != 0u)) {
+    eff_kind = kernels::DenseWeight::Kind::kBf16;
+  }
+  list->push_back({t, nullptr, dst, eff_kind, is_output_head, nullptr});
   return true;
 }
 
@@ -209,13 +240,15 @@ Model::~Model() {
 }
 
 std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
-                                   std::string* error) {
+                                   std::string* error,
+                                   DenseQuantMode dense_quant) {
   core::GgufOpenOptions opts{};
   opts.allow_unsized_tensors = true;
   auto reader = core::GgufReader::OpenFile(gguf_path, error, opts);
   if (reader == nullptr) return nullptr;
 
   std::unique_ptr<Model> model(new Model());
+  model->dense_quant_ = dense_quant;
   if (!ParseConfig(*reader, &model->config_, error)) return nullptr;
 
   model->tokenizer_ = Tokenizer::Load(*reader, error);
@@ -227,6 +260,16 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
   dense_uploads.reserve(cfg.block_count * 26 + 8);
   mxfp4_uploads.reserve(cfg.block_count * 2);
 
+  auto kind_for = [&](bool allow_q4) {
+    if (dense_quant == DenseQuantMode::kBf16) {
+      return kernels::DenseWeight::Kind::kBf16;
+    }
+    if (dense_quant == DenseQuantMode::kQ4 && allow_q4) {
+      return kernels::DenseWeight::Kind::kQ4SoA;
+    }
+    return kernels::DenseWeight::Kind::kQ8SoA;
+  };
+
   auto q_f32 = [&](const std::string& name, const float** dst,
                    bool req = true) {
     return QueueTyped(*reader, name, core::GgmlType::kF32, req, &dense_uploads,
@@ -237,9 +280,14 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     return QueueTyped(*reader, name, core::GgmlType::kBF16, req, &dense_uploads,
                       reinterpret_cast<const void**>(dst), error);
   };
+  auto q_dw = [&](const std::string& name, kernels::DenseWeight* dst,
+                  bool allow_q4, bool req = true, bool is_output_head = false) {
+    return QueueDenseWeight(*reader, name, req, kind_for(allow_q4),
+                            is_output_head, &dense_uploads, dst, error);
+  };
 
   if (!q_bf16("token_embd.weight", &model->tok_embd_) ||
-      !q_bf16("output.weight", &model->output_) ||
+      !q_dw("output.weight", &model->output_, /*allow_q4=*/false, true, true) ||
       !q_f32("output_norm.weight", &model->output_norm_) ||
       !q_f32("hc_head_read.weight", &model->hc_head_read_)) {
     return nullptr;
@@ -255,7 +303,7 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
 
     if (!q_f32(p + "attn_norm.weight", &L->attn_norm)) return false;
     if (is_mtp) {
-      if (!q_bf16(p + "nextn.eh_proj.weight", &L->eh_proj) ||
+      if (!q_dw(p + "nextn.eh_proj.weight", &L->eh_proj, false) ||
           !q_f32(p + "nextn.enorm.weight", &L->enorm) ||
           !q_f32(p + "nextn.hnorm.weight", &L->hnorm) ||
           !q_f32(p + "nextn.shared_head_norm.weight", &L->shared_head_norm)) {
@@ -270,13 +318,13 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     }
 
     if (L->is_gdp) {
-      if (!q_bf16(p + "attn_q.weight", &L->wq) ||
-          !q_bf16(p + "attn_k.weight", &L->wk) ||
-          !q_bf16(p + "attn_v.weight", &L->wv) ||
-          !q_bf16(p + "attn_output.weight", &L->wo) ||
-          !q_bf16(p + "attn_gate.weight", &L->wg) ||
-          !q_bf16(p + "ssm_alpha.weight", &L->ssm_alpha) ||
-          !q_bf16(p + "ssm_beta.weight", &L->ssm_beta) ||
+      if (!q_dw(p + "attn_q.weight", &L->wq, true) ||
+          !q_dw(p + "attn_k.weight", &L->wk, true) ||
+          !q_dw(p + "attn_v.weight", &L->wv, true) ||
+          !q_dw(p + "attn_output.weight", &L->wo, true) ||
+          !q_dw(p + "attn_gate.weight", &L->wg, true) ||
+          !q_dw(p + "ssm_alpha.weight", &L->ssm_alpha, false) ||
+          !q_dw(p + "ssm_beta.weight", &L->ssm_beta, false) ||
           !q_f32(p + "ssm_conv1d.weight", &L->ssm_conv1d) ||
           !q_f32(p + "ssm_a.weight", &L->ssm_a) ||
           !q_f32(p + "ssm_dt.bias", &L->ssm_dt_b) ||
@@ -284,16 +332,16 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
         return false;
       }
     } else {
-      if (!q_bf16(p + "attn_q.weight", &L->wq) ||
-          !q_bf16(p + "attn_k.weight", &L->wk) ||
-          !q_bf16(p + "attn_v.weight", &L->wv) ||
-          !q_bf16(p + "attn_output.weight", &L->wo) ||
+      if (!q_dw(p + "attn_q.weight", &L->wq, false) ||
+          !q_dw(p + "attn_k.weight", &L->wk, false) ||
+          !q_dw(p + "attn_v.weight", &L->wv, false) ||
+          !q_dw(p + "attn_output.weight", &L->wo, false) ||
           !q_f32(p + "indexer.q_norm.weight", &L->idx_q_norm) ||
           !q_f32(p + "indexer.q_norm.bias", &L->idx_q_norm_b) ||
           !q_f32(p + "indexer.k_norm.weight", &L->idx_k_norm) ||
           !q_f32(p + "indexer.k_norm.bias", &L->idx_k_norm_b) ||
-          !q_bf16(p + "indexer.attn_q_b.weight", &L->idx_q_b) ||
-          !q_bf16(p + "indexer.attn_k.weight", &L->idx_k) ||
+          !q_dw(p + "indexer.attn_q_b.weight", &L->idx_q_b, false) ||
+          !q_dw(p + "indexer.attn_k.weight", &L->idx_k, false) ||
           !q_f32(p + "indexer.proj.weight", &L->idx_proj)) {
         return false;
       }
@@ -311,8 +359,8 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     }
 
     if (!L->is_moe) {
-      if (!q_bf16(p + "ffn_up.weight", &L->ffn_up) ||
-          !q_bf16(p + "ffn_down.weight", &L->ffn_down)) {
+      if (!q_dw(p + "ffn_up.weight", &L->ffn_up, true) ||
+          !q_dw(p + "ffn_down.weight", &L->ffn_down, true)) {
         return false;
       }
     } else {
@@ -322,10 +370,10 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
           !q_f32(p + "ffn_gate_inp.weight", &L->ffn_gate_inp) ||
           !q_f32(p + "exp_probs_b.bias", &L->exp_probs_b) ||
           !q_f32(p + "ffn_routed_norm.weight", &L->ffn_routed_norm) ||
-          !q_bf16(p + "ffn_latent_down.weight", &L->ffn_latent_down) ||
-          !q_bf16(p + "ffn_latent_up.weight", &L->ffn_latent_up) ||
-          !q_bf16(p + "ffn_up_shexp.weight", &L->ffn_up_shexp) ||
-          !q_bf16(p + "ffn_down_shexp.weight", &L->ffn_down_shexp) ||
+          !q_dw(p + "ffn_latent_down.weight", &L->ffn_latent_down, false) ||
+          !q_dw(p + "ffn_latent_up.weight", &L->ffn_latent_up, false) ||
+          !q_dw(p + "ffn_up_shexp.weight", &L->ffn_up_shexp, true) ||
+          !q_dw(p + "ffn_down_shexp.weight", &L->ffn_down_shexp, true) ||
           !QueueMxfp4(*reader, p + "ffn_up_exps.weight", &mxfp4_uploads,
                       &L->ffn_up_exps, error) ||
           !QueueMxfp4(*reader, p + "ffn_down_exps.weight", &mxfp4_uploads,
@@ -352,26 +400,148 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
       gufo::hip::WeightUpload::Create(reader->GetMappedRegions(), error);
   if (uploader == nullptr) return nullptr;
 
+  std::vector<void*> temp_bf16_allocs;
+  auto free_temps = [&]() {
+    for (void* p : temp_bf16_allocs) {
+      if (p) (void)hipFree(p);
+    }
+    temp_bf16_allocs.clear();
+  };
+
   std::size_t total_bytes = 0;
+  const std::uint16_t* output_bf16_ptr = nullptr;
   for (auto& u : dense_uploads) {
     void* dev = nullptr;
     const hipError_t herr =
         gufo::hip::AllocateDeviceOrManaged(&dev, u.info->size_bytes);
     if (herr != hipSuccess) {
+      free_temps();
       if (error) {
         *error = std::string("nemochonk: GPU allocation failed for ") +
                  std::string(u.info->name) + ": " + hipGetErrorString(herr);
       }
       return nullptr;
     }
-    model->owned_allocs_.push_back(dev);
-    *u.dst_ptr = dev;
-    total_bytes += u.info->size_bytes;
+    if (u.is_output_head) {
+      output_bf16_ptr = static_cast<const std::uint16_t*>(dev);
+    }
+    if (u.dst_dw != nullptr &&
+        u.target_kind != kernels::DenseWeight::Kind::kBf16) {
+      u.temp_bf16 = dev;
+      temp_bf16_allocs.push_back(dev);
+    } else {
+      model->owned_allocs_.push_back(dev);
+      total_bytes += u.info->size_bytes;
+      if (u.dst_dw != nullptr) {
+        *u.dst_dw = kernels::DenseWeight::FromBf16(
+            static_cast<const std::uint16_t*>(dev));
+      } else if (u.dst_ptr != nullptr) {
+        *u.dst_ptr = dev;
+      }
+    }
     if (!uploader->CopyMapped(u.info->data, u.info->size_bytes, dev, error)) {
+      free_temps();
       return nullptr;
     }
   }
-  if (!uploader->Finish(error)) return nullptr;
+  if (!uploader->Finish(error)) {
+    free_temps();
+    return nullptr;
+  }
+
+  // Build fast Q4 SoA shadow copy of output.weight (~453 MB) for MTP greedy
+  // drafting BEFORE freeing any temporary BF16 output.weight buffer!
+  if (model->has_mtp_ && output_bf16_ptr != nullptr &&
+      (cfg.d_model % 32u) == 0u) {
+    const std::size_t total_blocks =
+        static_cast<std::size_t>(cfg.vocab_size) * (cfg.d_model / 32u);
+    void* d_q4_qs = nullptr;
+    void* d_q4_sc = nullptr;
+    if (gufo::hip::AllocateDeviceOrManaged(&d_q4_qs, total_blocks * 16u) ==
+            hipSuccess &&
+        gufo::hip::AllocateDeviceOrManaged(
+            &d_q4_sc, total_blocks * sizeof(std::uint16_t)) == hipSuccess) {
+      model->owned_allocs_.push_back(d_q4_qs);
+      model->owned_allocs_.push_back(d_q4_sc);
+      model->output_draft_q4_.qs = static_cast<std::uint8_t*>(d_q4_qs);
+      model->output_draft_q4_.scales = static_cast<std::uint16_t*>(d_q4_sc);
+      if (!kernels::LaunchQuantizeBf16ToQ4SoA(
+              output_bf16_ptr, model->output_draft_q4_,
+              static_cast<int>(cfg.vocab_size), static_cast<int>(cfg.d_model),
+              nullptr) ||
+          hipDeviceSynchronize() != hipSuccess) {
+        model->output_draft_q4_ = {};
+      } else {
+        total_bytes += total_blocks * (16u + sizeof(std::uint16_t));
+      }
+    } else {
+      if (d_q4_qs) (void)hipFree(d_q4_qs);
+      if (d_q4_sc) (void)hipFree(d_q4_sc);
+    }
+  }
+
+  // On-the-fly GPU quantization of BF16 dense projections to Q8_0 / Q4_0 SoA,
+  // freeing temporary BF16 buffers immediately before MXFP4 upload!
+  if (!temp_bf16_allocs.empty()) {
+    for (auto& u : dense_uploads) {
+      if (u.temp_bf16 == nullptr || u.dst_dw == nullptr) continue;
+      const int in_dim = static_cast<int>(u.info->dimensions[0]);
+      const int out_dim = static_cast<int>(u.info->ElementCount() / in_dim);
+      const std::size_t total_blocks =
+          static_cast<std::size_t>(out_dim) * static_cast<std::size_t>(in_dim >> 5);
+      const std::size_t qs_bytes =
+          (u.target_kind == kernels::DenseWeight::Kind::kQ8SoA)
+              ? (total_blocks * 32u)
+              : (total_blocks * 16u);
+      const std::size_t sc_bytes = total_blocks * sizeof(std::uint16_t);
+      void* d_qs = nullptr;
+      void* d_sc = nullptr;
+      if (gufo::hip::AllocateDeviceOrManaged(&d_qs, qs_bytes) != hipSuccess ||
+          gufo::hip::AllocateDeviceOrManaged(&d_sc, sc_bytes) != hipSuccess) {
+        if (d_qs) (void)hipFree(d_qs);
+        if (d_sc) (void)hipFree(d_sc);
+        free_temps();
+        if (error) {
+          *error = "nemochonk: GPU allocation failed for quantized " +
+                   std::string(u.info->name);
+        }
+        return nullptr;
+      }
+      model->owned_allocs_.push_back(d_qs);
+      model->owned_allocs_.push_back(d_sc);
+      total_bytes += qs_bytes + sc_bytes;
+
+      const auto* bf16_src = static_cast<const std::uint16_t*>(u.temp_bf16);
+      bool ok = false;
+      if (u.target_kind == kernels::DenseWeight::Kind::kQ8SoA) {
+        kernels::Q8SoA q8{static_cast<std::int8_t*>(d_qs),
+                          static_cast<std::uint16_t*>(d_sc)};
+        ok = kernels::LaunchQuantizeBf16ToQ8SoA(bf16_src, q8, out_dim, in_dim,
+                                                nullptr);
+        *u.dst_dw = kernels::DenseWeight::FromQ8(q8);
+      } else {
+        kernels::Q4SoA q4{static_cast<std::uint8_t*>(d_qs),
+                          static_cast<std::uint16_t*>(d_sc)};
+        ok = kernels::LaunchQuantizeBf16ToQ4SoA(bf16_src, q4, out_dim, in_dim,
+                                                nullptr);
+        *u.dst_dw = kernels::DenseWeight::FromQ4(q4);
+      }
+      if (!ok) {
+        free_temps();
+        if (error) {
+          *error = "nemochonk: GPU quantization failed for " +
+                   std::string(u.info->name);
+        }
+        return nullptr;
+      }
+    }
+    if (hipDeviceSynchronize() != hipSuccess) {
+      free_temps();
+      if (error) *error = "nemochonk: GPU sync after dense quantization failed";
+      return nullptr;
+    }
+    free_temps();
+  }
 
   // Upload & GPU-repack MXFP4 tensors from AoS (17 B/blk) -> aligned SoA (16 B qs + 1 B scale).
   std::size_t max_aos_bytes = 0;
@@ -440,38 +610,6 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     return nullptr;
   }
   if (staging) (void)hipFree(staging);
-
-  // Build fast Q4 SoA shadow copy of output.weight (~453 MB) for MTP greedy
-  // drafting ONLY. Cuts MTP lm_head latency ~3.5x while VerifyTokens/Trunk keep
-  // exact BF16 output.weight (100% mathematically identical tokens!).
-  if (model->has_mtp_ && model->output_ != nullptr &&
-      (cfg.d_model % 32u) == 0u) {
-    const std::size_t total_blocks =
-        static_cast<std::size_t>(cfg.vocab_size) * (cfg.d_model / 32u);
-    void* d_q4_qs = nullptr;
-    void* d_q4_sc = nullptr;
-    if (gufo::hip::AllocateDeviceOrManaged(&d_q4_qs, total_blocks * 16u) ==
-            hipSuccess &&
-        gufo::hip::AllocateDeviceOrManaged(
-            &d_q4_sc, total_blocks * sizeof(std::uint16_t)) == hipSuccess) {
-      model->owned_allocs_.push_back(d_q4_qs);
-      model->owned_allocs_.push_back(d_q4_sc);
-      model->output_draft_q4_.qs = static_cast<std::uint8_t*>(d_q4_qs);
-      model->output_draft_q4_.scales = static_cast<std::uint16_t*>(d_q4_sc);
-      if (!kernels::LaunchQuantizeBf16ToQ4SoA(
-              model->output_, model->output_draft_q4_,
-              static_cast<int>(cfg.vocab_size), static_cast<int>(cfg.d_model),
-              nullptr) ||
-          hipDeviceSynchronize() != hipSuccess) {
-        model->output_draft_q4_ = {};
-      } else {
-        total_bytes += total_blocks * (16u + sizeof(std::uint16_t));
-      }
-    } else {
-      if (d_q4_qs) (void)hipFree(d_q4_qs);
-      if (d_q4_sc) (void)hipFree(d_q4_sc);
-    }
-  }
 
   model->weight_bytes_ = total_bytes;
   return model;

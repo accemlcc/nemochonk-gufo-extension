@@ -481,19 +481,165 @@ __global__ void QuantizeBf16ToQ4SoAKernel(const std::uint16_t* __restrict__ w,
   }
 }
 
-__device__ __forceinline__ float Q4BlockDot(uint4 qv, std::uint16_t sc_u16,
-                                            const float* __restrict__ xb) {
+// ---------------- Q8_0 SoA Quantizer, Dequantizer & GEMV Kernels ----------------
+// Each block of 32 BF16 weights -> 32B signed int8 (2x uint4) + 1 FP16 scale.
+// Cuts dense decode bandwidth ~1.88x (8.45 GB -> 4.49 GB) with ~lossless quality!
+__global__ void QuantizeBf16ToQ8SoAKernel(const std::uint16_t* __restrict__ w,
+                                          std::int8_t* __restrict__ qs,
+                                          std::uint16_t* __restrict__ scales,
+                                          std::size_t total_blocks) {
+  const std::size_t blk =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (blk >= total_blocks) return;
+
+  const std::uint16_t* src = w + blk * 32u;
+  float vals[32];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const float v = Bf16ToF32(src[i]);
+    vals[i] = v;
+    amax = fmaxf(amax, fabsf(v));
+  }
+  const float scale = amax / 127.0f;
+  const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+  const __half sc_h = __float2half(scale);
+  std::uint16_t sc_u16 = 0;
+  std::memcpy(&sc_u16, &sc_h, 2);
+  scales[blk] = sc_u16;
+
+  std::int8_t* dst = qs + blk * 32u;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    int q = static_cast<int>(rintf(vals[i] * inv_scale));
+    q = min(127, max(-127, q));
+    dst[i] = static_cast<std::int8_t>(q);
+  }
+}
+
+// Coalesced 4-lanes-per-block Q8 -> BF16 dequantizer:
+// each thread reads 8B (uint2) and writes 16B (uint4) with unit stride across lanes.
+__global__ void DequantQ8ToBf16Kernel(const std::int8_t* __restrict__ qs,
+                                      const std::uint16_t* __restrict__ scales,
+                                      std::uint16_t* __restrict__ dst_bf16,
+                                      std::size_t total_quarters) {
+  const std::size_t q =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (q >= total_quarters) return;
+
+  __half sc_h;
+  std::memcpy(&sc_h, &scales[q >> 2], 2);
+  const float sc = __half2float(sc_h);
+  const uint2 q2 = reinterpret_cast<const uint2*>(qs)[q];
+  const std::uint32_t p0 = q2.x;
+  const std::uint32_t p1 = q2.y;
+  uint4 out4;
+  out4.x = static_cast<std::uint32_t>(
+               F32ToBf16Rne(static_cast<float>(static_cast<std::int8_t>(p0)) * sc)) |
+           (static_cast<std::uint32_t>(F32ToBf16Rne(
+                static_cast<float>(static_cast<std::int8_t>(p0 >> 8)) * sc))
+            << 16);
+  out4.y = static_cast<std::uint32_t>(F32ToBf16Rne(
+               static_cast<float>(static_cast<std::int8_t>(p0 >> 16)) * sc)) |
+           (static_cast<std::uint32_t>(F32ToBf16Rne(
+                static_cast<float>(static_cast<std::int8_t>(p0 >> 24)) * sc))
+            << 16);
+  out4.z = static_cast<std::uint32_t>(
+               F32ToBf16Rne(static_cast<float>(static_cast<std::int8_t>(p1)) * sc)) |
+           (static_cast<std::uint32_t>(F32ToBf16Rne(
+                static_cast<float>(static_cast<std::int8_t>(p1 >> 8)) * sc))
+            << 16);
+  out4.w = static_cast<std::uint32_t>(F32ToBf16Rne(
+               static_cast<float>(static_cast<std::int8_t>(p1 >> 16)) * sc)) |
+           (static_cast<std::uint32_t>(F32ToBf16Rne(
+                static_cast<float>(static_cast<std::int8_t>(p1 >> 24)) * sc))
+            << 16);
+  reinterpret_cast<uint4*>(dst_bf16)[q] = out4;
+}
+
+// Coalesced 4-lanes-per-block Q4 -> BF16 dequantizer:
+// each thread reads 4B (uint32) and writes 2x uint2 (lo/hi halves of the 32-block).
+__global__ void DequantQ4ToBf16Kernel(const std::uint8_t* __restrict__ qs,
+                                      const std::uint16_t* __restrict__ scales,
+                                      std::uint16_t* __restrict__ dst_bf16,
+                                      std::size_t total_quarters) {
+  const std::size_t q =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (q >= total_quarters) return;
+
+  const std::size_t blk = q >> 2;
+  const std::size_t sub = q & 3u;
+  __half sc_h;
+  std::memcpy(&sc_h, &scales[blk], 2);
+  const float sc = __half2float(sc_h);
+  const std::uint32_t p = reinterpret_cast<const std::uint32_t*>(qs)[q];
+
+  uint2 lo2;
+  lo2.x = static_cast<std::uint32_t>(
+              F32ToBf16Rne((__uint2float_rn(p & 0xfu) - 8.0f) * sc)) |
+          (static_cast<std::uint32_t>(
+               F32ToBf16Rne((__uint2float_rn((p >> 8) & 0xfu) - 8.0f) * sc))
+           << 16);
+  lo2.y = static_cast<std::uint32_t>(
+              F32ToBf16Rne((__uint2float_rn((p >> 16) & 0xfu) - 8.0f) * sc)) |
+          (static_cast<std::uint32_t>(
+               F32ToBf16Rne((__uint2float_rn((p >> 24) & 0xfu) - 8.0f) * sc))
+           << 16);
+
+  uint2 hi2;
+  hi2.x = static_cast<std::uint32_t>(
+              F32ToBf16Rne((__uint2float_rn((p >> 4) & 0xfu) - 8.0f) * sc)) |
+          (static_cast<std::uint32_t>(
+               F32ToBf16Rne((__uint2float_rn((p >> 12) & 0xfu) - 8.0f) * sc))
+           << 16);
+  hi2.y = static_cast<std::uint32_t>(
+              F32ToBf16Rne((__uint2float_rn((p >> 20) & 0xfu) - 8.0f) * sc)) |
+          (static_cast<std::uint32_t>(
+               F32ToBf16Rne((__uint2float_rn((p >> 28) & 0xfu) - 8.0f) * sc))
+           << 16);
+
+  std::uint16_t* dst_blk = dst_bf16 + (blk << 5) + (sub << 2);
+  *reinterpret_cast<uint2*>(dst_blk) = lo2;
+  *reinterpret_cast<uint2*>(dst_blk + 16) = hi2;
+}
+
+// 2-lanes-per-block (16 elems/lane, unit-stride uint4!) Q8_0 N=1 dot product.
+__device__ __forceinline__ float Q8HalfAccum1(uint4 qv, std::uint16_t sc_u16,
+                                              const float* __restrict__ x,
+                                              int k_base) {
   __half sc_h;
   std::memcpy(&sc_h, &sc_u16, 2);
   const float sc = __half2float(sc_h);
   const std::uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+  float s = 0.0f;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const std::uint32_t p = words[w];
+    const float4 xv = *reinterpret_cast<const float4*>(x + k_base + w * 4);
+    s = fmaf(static_cast<float>(static_cast<std::int8_t>(p)), xv.x, s);
+    s = fmaf(static_cast<float>(static_cast<std::int8_t>(p >> 8)), xv.y, s);
+    s = fmaf(static_cast<float>(static_cast<std::int8_t>(p >> 16)), xv.z, s);
+    s = fmaf(static_cast<float>(static_cast<std::int8_t>(p >> 24)), xv.w, s);
+  }
+  return s * sc;
+}
+
+// 1-lane-per-block (32 elems/lane, unit-stride uint4!) Q4_0 N=1 dot product.
+__device__ __forceinline__ float Q4BlockAccum1(uint4 qv, std::uint16_t sc_u16,
+                                               const float* __restrict__ x,
+                                               int k_base) {
+  __half sc_h;
+  std::memcpy(&sc_h, &sc_u16, 2);
+  const float sc = __half2float(sc_h);
+  const std::uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+  const float* xb = x + k_base;
   float bsum = 0.0f;
   float xsum = 0.0f;
 #pragma unroll
-  for (int widx = 0; widx < 4; ++widx) {
-    const std::uint32_t p = words[widx];
-    const float4 xl = *reinterpret_cast<const float4*>(xb + widx * 4);
-    const float4 xh = *reinterpret_cast<const float4*>(xb + 16 + widx * 4);
+  for (int w = 0; w < 4; ++w) {
+    const std::uint32_t p = words[w];
+    const float4 xl = *reinterpret_cast<const float4*>(xb + w * 4);
+    const float4 xh = *reinterpret_cast<const float4*>(xb + 16 + w * 4);
     xsum += (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
     bsum = fmaf(__uint2float_rn(p & 0xfu), xl.x, bsum);
     bsum = fmaf(__uint2float_rn((p >> 8) & 0xfu), xl.y, bsum);
@@ -507,36 +653,387 @@ __device__ __forceinline__ float Q4BlockDot(uint4 qv, std::uint16_t sc_u16,
   return fmaf(-8.0f, xsum, bsum) * sc;
 }
 
+// 4-lanes-per-block (8 elems/lane) coalesced Q8_0 quarter-block accumulator.
+// Unit-stride uint2 weight loads + unit-stride float4 x loads + ~40 VGPRs at N=4!
+template <int kMaxT, bool kExact>
+__device__ __forceinline__ void Q8QuarterAccumBatch(
+    uint2 q2, std::uint16_t sc_u16, const float* __restrict__ x, int n_tokens,
+    int in_dim, int k_base, float (&acc)[kMaxT]) {
+  __half sc_h;
+  std::memcpy(&sc_h, &sc_u16, 2);
+  const float sc = __half2float(sc_h);
+  const std::uint32_t p0 = q2.x;
+  const std::uint32_t p1 = q2.y;
+  const float w0 = static_cast<float>(static_cast<std::int8_t>(p0)) * sc;
+  const float w1 = static_cast<float>(static_cast<std::int8_t>(p0 >> 8)) * sc;
+  const float w2 = static_cast<float>(static_cast<std::int8_t>(p0 >> 16)) * sc;
+  const float w3 = static_cast<float>(static_cast<std::int8_t>(p0 >> 24)) * sc;
+  const float w4 = static_cast<float>(static_cast<std::int8_t>(p1)) * sc;
+  const float w5 = static_cast<float>(static_cast<std::int8_t>(p1 >> 8)) * sc;
+  const float w6 = static_cast<float>(static_cast<std::int8_t>(p1 >> 16)) * sc;
+  const float w7 = static_cast<float>(static_cast<std::int8_t>(p1 >> 24)) * sc;
+#pragma unroll
+  for (int t = 0; t < kMaxT; ++t) {
+    if (kExact || t < n_tokens) {
+      const float* xt = x + static_cast<std::size_t>(t) * in_dim + k_base;
+      const float4 x0 = *reinterpret_cast<const float4*>(xt);
+      const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+      float a = acc[t];
+      a = fmaf(w0, x0.x, a);
+      a = fmaf(w1, x0.y, a);
+      a = fmaf(w2, x0.z, a);
+      a = fmaf(w3, x0.w, a);
+      a = fmaf(w4, x1.x, a);
+      a = fmaf(w5, x1.y, a);
+      a = fmaf(w6, x1.z, a);
+      a = fmaf(w7, x1.w, a);
+      acc[t] = a;
+    }
+  }
+}
+
+// 4-lanes-per-block (8 elems/lane) coalesced Q4_0 quarter-block accumulator.
+// Unit-stride uint32 weight loads + 4-lane single-cache-line x loads + ~40 VGPRs at N=4!
+template <int kMaxT, bool kExact>
+__device__ __forceinline__ void Q4QuarterAccumBatch(
+    std::uint32_t p, std::uint16_t sc_u16, const float* __restrict__ x,
+    int n_tokens, int in_dim, int k_base_lo, float (&acc)[kMaxT]) {
+  __half sc_h;
+  std::memcpy(&sc_h, &sc_u16, 2);
+  const float sc = __half2float(sc_h);
+  const float l0 = (__uint2float_rn(p & 0xfu) - 8.0f) * sc;
+  const float l1 = (__uint2float_rn((p >> 8) & 0xfu) - 8.0f) * sc;
+  const float l2 = (__uint2float_rn((p >> 16) & 0xfu) - 8.0f) * sc;
+  const float l3 = (__uint2float_rn((p >> 24) & 0xfu) - 8.0f) * sc;
+  const float h0 = (__uint2float_rn((p >> 4) & 0xfu) - 8.0f) * sc;
+  const float h1 = (__uint2float_rn((p >> 12) & 0xfu) - 8.0f) * sc;
+  const float h2 = (__uint2float_rn((p >> 20) & 0xfu) - 8.0f) * sc;
+  const float h3 = (__uint2float_rn((p >> 28) & 0xfu) - 8.0f) * sc;
+#pragma unroll
+  for (int t = 0; t < kMaxT; ++t) {
+    if (kExact || t < n_tokens) {
+      const float* xb = x + static_cast<std::size_t>(t) * in_dim + k_base_lo;
+      const float4 xl = *reinterpret_cast<const float4*>(xb);
+      const float4 xh = *reinterpret_cast<const float4*>(xb + 16);
+      float a = acc[t];
+      a = fmaf(l0, xl.x, a);
+      a = fmaf(l1, xl.y, a);
+      a = fmaf(l2, xl.z, a);
+      a = fmaf(l3, xl.w, a);
+      a = fmaf(h0, xh.x, a);
+      a = fmaf(h1, xh.y, a);
+      a = fmaf(h2, xh.z, a);
+      a = fmaf(h3, xh.w, a);
+      acc[t] = a;
+    }
+  }
+}
+
+template <int kMaxT, bool kExact = false>
 __launch_bounds__(128, 4) __global__
-    void Q4Gemv1Kernel(const std::uint8_t* __restrict__ qs,
-                       const std::uint16_t* __restrict__ scales,
-                       const float* __restrict__ x, float* __restrict__ y,
-                       int in_dim, int out_dim) {
+    void Q8GemvSmallBatchKernel(const std::int8_t* __restrict__ qs,
+                                const std::uint16_t* __restrict__ scales,
+                                const float* __restrict__ x,
+                                float* __restrict__ y, int n_tokens,
+                                int in_dim, int out_dim, bool add_to_y,
+                                float relu_clamp) {
   const int wave_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
   if (row >= out_dim) return;
 
+  float acc[kMaxT];
+#pragma unroll
+  for (int t = 0; t < kMaxT; ++t) acc[t] = 0.0f;
+
   const int n_blocks = in_dim >> 5;
   const std::size_t row_base = static_cast<std::size_t>(row) * n_blocks;
-  const uint4* qs_row = reinterpret_cast<const uint4*>(qs + row_base * 16u);
   const std::uint16_t* sc_row = scales + row_base;
 
-  float acc = 0.0f;
-  int b = lane;
-  for (; b + 32 < n_blocks; b += 64) {
-    const uint4 qv0 = qs_row[b];
-    const std::uint16_t sc0 = sc_row[b];
-    const uint4 qv1 = qs_row[b + 32];
-    const std::uint16_t sc1 = sc_row[b + 32];
-    acc += Q4BlockDot(qv0, sc0, x + (b << 5));
-    acc += Q4BlockDot(qv1, sc1, x + ((b + 32) << 5));
+  if constexpr (kExact && kMaxT == 1) {
+    const int n_halves = in_dim >> 4;
+    const uint4* qs_h = reinterpret_cast<const uint4*>(qs + row_base * 32u);
+    for (int h = lane; h < n_halves; h += 32) {
+      acc[0] += Q8HalfAccum1(qs_h[h], sc_row[h >> 1], x, h << 4);
+    }
+  } else {
+    const int n_quarters = in_dim >> 3;
+    const uint2* qs_q = reinterpret_cast<const uint2*>(qs + row_base * 32u);
+    for (int q = lane; q < n_quarters; q += 32) {
+      Q8QuarterAccumBatch<kMaxT, kExact>(qs_q[q], sc_row[q >> 2], x, n_tokens,
+                                         in_dim, q << 3, acc);
+    }
   }
-  for (; b < n_blocks; b += 32) {
-    acc += Q4BlockDot(qs_row[b], sc_row[b], x + (b << 5));
+
+#pragma unroll
+  for (int t = 0; t < kMaxT; ++t) {
+    if (kExact || t < n_tokens) {
+      float sum = Wave32Sum(acc[t]);
+      if (lane == 0) {
+        if (relu_clamp > 0.0f) sum = ClampedReluSqrDevice(sum, relu_clamp);
+        float* dst = y + static_cast<std::size_t>(t) * out_dim + row;
+        *dst = add_to_y ? (*dst + sum) : sum;
+      }
+    }
   }
-  const float sum = Wave32Sum(acc);
-  if (lane == 0) y[row] = sum;
+}
+
+template <int kExactT>
+__launch_bounds__(128, 4) __global__
+    void Q8GemvSplitKSmallOutKernel(const std::int8_t* __restrict__ qs,
+                                    const std::uint16_t* __restrict__ scales,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ y, int in_dim,
+                                    int out_dim, bool add_to_y,
+                                    float relu_clamp) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= out_dim) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+
+  float acc[kExactT];
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) acc[t] = 0.0f;
+
+  const int n_blocks = in_dim >> 5;
+  const std::size_t row_base = static_cast<std::size_t>(row) * n_blocks;
+  const std::uint16_t* sc_row = scales + row_base;
+
+  if constexpr (kExactT == 1) {
+    const int n_halves = in_dim >> 4;
+    const uint4* qs_h = reinterpret_cast<const uint4*>(qs + row_base * 32u);
+    for (int h = tid; h < n_halves; h += 128) {
+      acc[0] += Q8HalfAccum1(qs_h[h], sc_row[h >> 1], x, h << 4);
+    }
+  } else {
+    const int n_quarters = in_dim >> 3;
+    const uint2* qs_q = reinterpret_cast<const uint2*>(qs + row_base * 32u);
+    for (int q = tid; q < n_quarters; q += 128) {
+      Q8QuarterAccumBatch<kExactT, true>(qs_q[q], sc_row[q >> 2], x, kExactT,
+                                         in_dim, q << 3, acc);
+    }
+  }
+
+  __shared__ float s_red[4][kExactT];
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) {
+    const float ws = Wave32Sum(acc[t]);
+    if (lane == 0) s_red[wave][t] = ws;
+  }
+  __syncthreads();
+  if (tid < kExactT) {
+    float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+    if (relu_clamp > 0.0f) sum = ClampedReluSqrDevice(sum, relu_clamp);
+    float* dst = y + static_cast<std::size_t>(tid) * out_dim + row;
+    *dst = add_to_y ? (*dst + sum) : sum;
+  }
+}
+
+template <int kExactT>
+__launch_bounds__(128, 4) __global__
+    void Q8MultiLinearKernel(MultiDenseProj proj, const float* __restrict__ x,
+                             int in_dim, int total_rows) {
+  const int wave_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
+  if (row >= total_rows) return;
+
+  int m = 0;
+  for (; m < proj.count - 1; ++m) {
+    if (row < proj.out_dim[m]) break;
+    row -= proj.out_dim[m];
+  }
+  const int n_blocks = in_dim >> 5;
+  const std::size_t row_base = static_cast<std::size_t>(row) * n_blocks;
+  const std::uint16_t* sc_row = proj.w[m].q8.scales + row_base;
+  float* y_base = proj.y[m];
+  const int out_dim = proj.out_dim[m];
+
+  float acc[kExactT];
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) acc[t] = 0.0f;
+
+  if constexpr (kExactT == 1) {
+    const int n_halves = in_dim >> 4;
+    const uint4* qs_h =
+        reinterpret_cast<const uint4*>(proj.w[m].q8.qs + row_base * 32u);
+    for (int h = lane; h < n_halves; h += 32) {
+      acc[0] += Q8HalfAccum1(qs_h[h], sc_row[h >> 1], x, h << 4);
+    }
+  } else {
+    const int n_quarters = in_dim >> 3;
+    const uint2* qs_q =
+        reinterpret_cast<const uint2*>(proj.w[m].q8.qs + row_base * 32u);
+    for (int q = lane; q < n_quarters; q += 32) {
+      Q8QuarterAccumBatch<kExactT, true>(qs_q[q], sc_row[q >> 2], x, kExactT,
+                                         in_dim, q << 3, acc);
+    }
+  }
+
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) {
+    const float sum = Wave32Sum(acc[t]);
+    if (lane == 0) {
+      y_base[static_cast<std::size_t>(t) * out_dim + row] = sum;
+    }
+  }
+}
+
+template <int kMaxT, bool kExact = false>
+__launch_bounds__(128, 4) __global__
+    void Q4GemvSmallBatchKernel(const std::uint8_t* __restrict__ qs,
+                                const std::uint16_t* __restrict__ scales,
+                                const float* __restrict__ x,
+                                float* __restrict__ y, int n_tokens,
+                                int in_dim, int out_dim, bool add_to_y,
+                                float relu_clamp) {
+  const int wave_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
+  if (row >= out_dim) return;
+
+  float acc[kMaxT];
+#pragma unroll
+  for (int t = 0; t < kMaxT; ++t) acc[t] = 0.0f;
+
+  const int n_blocks = in_dim >> 5;
+  const std::size_t row_base = static_cast<std::size_t>(row) * n_blocks;
+  const std::uint16_t* sc_row = scales + row_base;
+
+  if constexpr (kExact && kMaxT == 1) {
+    const uint4* qs_b = reinterpret_cast<const uint4*>(qs + row_base * 16u);
+    for (int b = lane; b < n_blocks; b += 32) {
+      acc[0] += Q4BlockAccum1(qs_b[b], sc_row[b], x, b << 5);
+    }
+  } else {
+    const int n_quarters = in_dim >> 3;
+    const std::uint32_t* qs_u32 =
+        reinterpret_cast<const std::uint32_t*>(qs + row_base * 16u);
+    for (int q = lane; q < n_quarters; q += 32) {
+      const int blk = q >> 2;
+      const int k_base_lo = (blk << 5) + ((q & 3) << 2);
+      Q4QuarterAccumBatch<kMaxT, kExact>(qs_u32[q], sc_row[blk], x, n_tokens,
+                                         in_dim, k_base_lo, acc);
+    }
+  }
+
+#pragma unroll
+  for (int t = 0; t < kMaxT; ++t) {
+    if (kExact || t < n_tokens) {
+      float sum = Wave32Sum(acc[t]);
+      if (lane == 0) {
+        if (relu_clamp > 0.0f) sum = ClampedReluSqrDevice(sum, relu_clamp);
+        float* dst = y + static_cast<std::size_t>(t) * out_dim + row;
+        *dst = add_to_y ? (*dst + sum) : sum;
+      }
+    }
+  }
+}
+
+template <int kExactT>
+__launch_bounds__(128, 4) __global__
+    void Q4GemvSplitKSmallOutKernel(const std::uint8_t* __restrict__ qs,
+                                    const std::uint16_t* __restrict__ scales,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ y, int in_dim,
+                                    int out_dim, bool add_to_y,
+                                    float relu_clamp) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= out_dim) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+
+  float acc[kExactT];
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) acc[t] = 0.0f;
+
+  const int n_blocks = in_dim >> 5;
+  const std::size_t row_base = static_cast<std::size_t>(row) * n_blocks;
+  const std::uint16_t* sc_row = scales + row_base;
+
+  if constexpr (kExactT == 1) {
+    const uint4* qs_b = reinterpret_cast<const uint4*>(qs + row_base * 16u);
+    for (int b = tid; b < n_blocks; b += 128) {
+      acc[0] += Q4BlockAccum1(qs_b[b], sc_row[b], x, b << 5);
+    }
+  } else {
+    const int n_quarters = in_dim >> 3;
+    const std::uint32_t* qs_u32 =
+        reinterpret_cast<const std::uint32_t*>(qs + row_base * 16u);
+    for (int q = tid; q < n_quarters; q += 128) {
+      const int blk = q >> 2;
+      const int k_base_lo = (blk << 5) + ((q & 3) << 2);
+      Q4QuarterAccumBatch<kExactT, true>(qs_u32[q], sc_row[blk], x, kExactT,
+                                         in_dim, k_base_lo, acc);
+    }
+  }
+
+  __shared__ float s_red[4][kExactT];
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) {
+    const float ws = Wave32Sum(acc[t]);
+    if (lane == 0) s_red[wave][t] = ws;
+  }
+  __syncthreads();
+  if (tid < kExactT) {
+    float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+    if (relu_clamp > 0.0f) sum = ClampedReluSqrDevice(sum, relu_clamp);
+    float* dst = y + static_cast<std::size_t>(tid) * out_dim + row;
+    *dst = add_to_y ? (*dst + sum) : sum;
+  }
+}
+
+template <int kExactT>
+__launch_bounds__(128, 4) __global__
+    void Q4MultiLinearKernel(MultiDenseProj proj, const float* __restrict__ x,
+                             int in_dim, int total_rows) {
+  const int wave_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
+  if (row >= total_rows) return;
+
+  int m = 0;
+  for (; m < proj.count - 1; ++m) {
+    if (row < proj.out_dim[m]) break;
+    row -= proj.out_dim[m];
+  }
+  const int n_blocks = in_dim >> 5;
+  const std::size_t row_base = static_cast<std::size_t>(row) * n_blocks;
+  const std::uint16_t* sc_row = proj.w[m].q4.scales + row_base;
+  float* y_base = proj.y[m];
+  const int out_dim = proj.out_dim[m];
+
+  float acc[kExactT];
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) acc[t] = 0.0f;
+
+  if constexpr (kExactT == 1) {
+    const uint4* qs_b =
+        reinterpret_cast<const uint4*>(proj.w[m].q4.qs + row_base * 16u);
+    for (int b = lane; b < n_blocks; b += 32) {
+      acc[0] += Q4BlockAccum1(qs_b[b], sc_row[b], x, b << 5);
+    }
+  } else {
+    const int n_quarters = in_dim >> 3;
+    const std::uint32_t* qs_u32 =
+        reinterpret_cast<const std::uint32_t*>(proj.w[m].q4.qs + row_base * 16u);
+    for (int q = lane; q < n_quarters; q += 32) {
+      const int blk = q >> 2;
+      const int k_base_lo = (blk << 5) + ((q & 3) << 2);
+      Q4QuarterAccumBatch<kExactT, true>(qs_u32[q], sc_row[blk], x, kExactT,
+                                         in_dim, k_base_lo, acc);
+    }
+  }
+
+#pragma unroll
+  for (int t = 0; t < kExactT; ++t) {
+    const float sum = Wave32Sum(acc[t]);
+    if (lane == 0) {
+      y_base[static_cast<std::size_t>(t) * out_dim + row] = sum;
+    }
+  }
 }
 
 // ---------------- Coalesced Wave32 F32 GEMV ----------------
@@ -1917,12 +2414,202 @@ bool LaunchQuantizeBf16ToQ4SoA(const std::uint16_t* w_bf16, Q4SoA dst,
   return hipGetLastError() == hipSuccess;
 }
 
+bool LaunchQuantizeBf16ToQ8SoA(const std::uint16_t* w_bf16, Q8SoA dst,
+                               int out_dim, int in_dim, hipStream_t stream) {
+  if (out_dim <= 0 || in_dim <= 0 || (in_dim & 31) != 0) return false;
+  const std::size_t total_blocks =
+      static_cast<std::size_t>(out_dim) * static_cast<std::size_t>(in_dim >> 5);
+  const std::size_t blocks = (total_blocks + 255u) / 256u;
+  hipLaunchKernelGGL(QuantizeBf16ToQ8SoAKernel,
+                     dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,
+                     w_bf16, dst.qs, dst.scales, total_blocks);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool LaunchDequantQ8ToBf16(Q8SoA src, std::uint16_t* dst_bf16, int out_dim,
+                           int in_dim, hipStream_t stream) {
+  if (out_dim <= 0 || in_dim <= 0 || (in_dim & 31) != 0) return false;
+  const std::size_t total_quarters =
+      static_cast<std::size_t>(out_dim) * static_cast<std::size_t>(in_dim >> 3);
+  const std::size_t blocks = (total_quarters + 255u) / 256u;
+  hipLaunchKernelGGL(DequantQ8ToBf16Kernel,
+                     dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,
+                     src.qs, src.scales, dst_bf16, total_quarters);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool LaunchDequantQ4ToBf16(Q4SoA src, std::uint16_t* dst_bf16, int out_dim,
+                           int in_dim, hipStream_t stream) {
+  if (out_dim <= 0 || in_dim <= 0 || (in_dim & 31) != 0) return false;
+  const std::size_t total_quarters =
+      static_cast<std::size_t>(out_dim) * static_cast<std::size_t>(in_dim >> 3);
+  const std::size_t blocks = (total_quarters + 255u) / 256u;
+  hipLaunchKernelGGL(DequantQ4ToBf16Kernel,
+                     dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,
+                     src.qs, src.scales, dst_bf16, total_quarters);
+  return hipGetLastError() == hipSuccess;
+}
+
 bool LaunchQ4Gemv1(Q4SoA w_q4, const float* x, float* y, int in_dim,
                    int out_dim, hipStream_t stream) {
   if (out_dim <= 0 || in_dim <= 0 || (in_dim & 31) != 0) return false;
   const int blocks = (out_dim + 3) / 4;
-  hipLaunchKernelGGL(Q4Gemv1Kernel, dim3(blocks), dim3(128), 0, stream,
-                     w_q4.qs, w_q4.scales, x, y, in_dim, out_dim);
+  hipLaunchKernelGGL((Q4GemvSmallBatchKernel<1, true>), dim3(blocks), dim3(128),
+                     0, stream, w_q4.qs, w_q4.scales, x, y, 1, in_dim, out_dim,
+                     false, 0.0f);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool LaunchDenseMultiLinear(const MultiDenseProj& proj, const float* x,
+                            int n_tokens, int in_dim, hipStream_t stream) {
+  if (n_tokens <= 0 || proj.count <= 0) return true;
+  if (n_tokens > 5) return false;
+  const auto kind = proj.w[0].kind;
+  bool uniform = true;
+  for (int i = 1; i < proj.count; ++i) {
+    if (proj.w[i].kind != kind) {
+      uniform = false;
+      break;
+    }
+  }
+  if (!uniform) {
+    for (int i = 0; i < proj.count; ++i) {
+      if (!LaunchDenseLinear(nullptr, proj.w[i], x, proj.y[i], nullptr, nullptr,
+                             n_tokens, in_dim, proj.out_dim[i], false, stream)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (kind == DenseWeight::Kind::kBf16) {
+    MultiBf16Proj bp{};
+    bp.count = proj.count;
+    for (int i = 0; i < proj.count; ++i) {
+      bp.w[i] = proj.w[i].bf16;
+      bp.y[i] = proj.y[i];
+      bp.out_dim[i] = proj.out_dim[i];
+    }
+    return LaunchBf16MultiLinear(bp, x, n_tokens, in_dim, stream);
+  }
+  if ((in_dim & 31) != 0) return false;
+  int total_rows = 0;
+  for (int i = 0; i < proj.count; ++i) total_rows += proj.out_dim[i];
+  const int blocks = (total_rows + 3) / 4;
+  if (kind == DenseWeight::Kind::kQ8SoA) {
+    if (n_tokens == 1)
+      hipLaunchKernelGGL((Q8MultiLinearKernel<1>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 2)
+      hipLaunchKernelGGL((Q8MultiLinearKernel<2>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 3)
+      hipLaunchKernelGGL((Q8MultiLinearKernel<3>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 4)
+      hipLaunchKernelGGL((Q8MultiLinearKernel<4>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else
+      hipLaunchKernelGGL((Q8MultiLinearKernel<5>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+  } else {
+    if (n_tokens == 1)
+      hipLaunchKernelGGL((Q4MultiLinearKernel<1>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 2)
+      hipLaunchKernelGGL((Q4MultiLinearKernel<2>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 3)
+      hipLaunchKernelGGL((Q4MultiLinearKernel<3>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 4)
+      hipLaunchKernelGGL((Q4MultiLinearKernel<4>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else
+      hipLaunchKernelGGL((Q4MultiLinearKernel<5>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
+bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
+                       float* y, std::uint16_t* x_bf16_scratch,
+                       std::uint16_t* w_bf16_scratch, int n_tokens, int in_dim,
+                       int out_dim, bool add_to_y, hipStream_t stream,
+                       float relu_clamp) {
+  if (n_tokens <= 0 || out_dim <= 0) return true;
+  if (w.kind == DenseWeight::Kind::kBf16) {
+    return LaunchBf16Linear(hipblas_handle, w.bf16, x, y, x_bf16_scratch,
+                            n_tokens, in_dim, out_dim, add_to_y, stream,
+                            relu_clamp);
+  }
+  if ((in_dim & 31) != 0) return false;
+  if (n_tokens > 8 && hipblas_handle != nullptr && x_bf16_scratch != nullptr &&
+      w_bf16_scratch != nullptr) {
+    const bool ok = (w.kind == DenseWeight::Kind::kQ8SoA)
+                        ? LaunchDequantQ8ToBf16(w.q8, w_bf16_scratch, out_dim,
+                                                in_dim, stream)
+                        : LaunchDequantQ4ToBf16(w.q4, w_bf16_scratch, out_dim,
+                                                in_dim, stream);
+    if (!ok) return false;
+    return LaunchBf16Linear(hipblas_handle, w_bf16_scratch, x, y,
+                            x_bf16_scratch, n_tokens, in_dim, out_dim, add_to_y,
+                            stream, relu_clamp);
+  }
+
+  const int blocks = (out_dim + 3) / 4;
+  if (w.kind == DenseWeight::Kind::kQ8SoA) {
+    if (n_tokens <= 5 && out_dim <= 1024 && in_dim >= 1024) {
+      if (n_tokens == 1)
+        hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<1>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+      else if (n_tokens == 2)
+        hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<2>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+      else if (n_tokens == 3)
+        hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<3>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+      else if (n_tokens == 4)
+        hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<4>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+      else
+        hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<5>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+      return hipGetLastError() == hipSuccess;
+    }
+    if (n_tokens == 1)
+      hipLaunchKernelGGL((Q8GemvSmallBatchKernel<1, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 1, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 2)
+      hipLaunchKernelGGL((Q8GemvSmallBatchKernel<2, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 2, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 3)
+      hipLaunchKernelGGL((Q8GemvSmallBatchKernel<3, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 3, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 4)
+      hipLaunchKernelGGL((Q8GemvSmallBatchKernel<4, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 4, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 5)
+      hipLaunchKernelGGL((Q8GemvSmallBatchKernel<5, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 5, in_dim, out_dim, add_to_y, relu_clamp);
+    else {
+      for (int t0 = 0; t0 < n_tokens; t0 += 8) {
+        const int chunk = std::min(8, n_tokens - t0);
+        hipLaunchKernelGGL((Q8GemvSmallBatchKernel<8, false>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x + static_cast<std::size_t>(t0) * in_dim, y + static_cast<std::size_t>(t0) * out_dim, chunk, in_dim, out_dim, add_to_y, relu_clamp);
+      }
+    }
+    return hipGetLastError() == hipSuccess;
+  }
+
+  // Q4SoA path
+  if (n_tokens <= 5 && out_dim <= 1024 && in_dim >= 1024) {
+    if (n_tokens == 1)
+      hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<1>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 2)
+      hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<2>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 3)
+      hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<3>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 4)
+      hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<4>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+    else
+      hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<5>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+    return hipGetLastError() == hipSuccess;
+  }
+  if (n_tokens == 1)
+    hipLaunchKernelGGL((Q4GemvSmallBatchKernel<1, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 1, in_dim, out_dim, add_to_y, relu_clamp);
+  else if (n_tokens == 2)
+    hipLaunchKernelGGL((Q4GemvSmallBatchKernel<2, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 2, in_dim, out_dim, add_to_y, relu_clamp);
+  else if (n_tokens == 3)
+    hipLaunchKernelGGL((Q4GemvSmallBatchKernel<3, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 3, in_dim, out_dim, add_to_y, relu_clamp);
+  else if (n_tokens == 4)
+    hipLaunchKernelGGL((Q4GemvSmallBatchKernel<4, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 4, in_dim, out_dim, add_to_y, relu_clamp);
+  else if (n_tokens == 5)
+    hipLaunchKernelGGL((Q4GemvSmallBatchKernel<5, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 5, in_dim, out_dim, add_to_y, relu_clamp);
+  else {
+    for (int t0 = 0; t0 < n_tokens; t0 += 8) {
+      const int chunk = std::min(8, n_tokens - t0);
+      hipLaunchKernelGGL((Q4GemvSmallBatchKernel<8, false>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x + static_cast<std::size_t>(t0) * in_dim, y + static_cast<std::size_t>(t0) * out_dim, chunk, in_dim, out_dim, add_to_y, relu_clamp);
+    }
+  }
   return hipGetLastError() == hipSuccess;
 }
 

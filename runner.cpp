@@ -52,8 +52,21 @@ bool IsSha256Hex(std::string_view value) noexcept {
          });
 }
 
+constexpr const char* DenseQuantName(DenseQuantMode mode) noexcept {
+  switch (mode) {
+    case DenseQuantMode::kQ8:
+      return "q8";
+    case DenseQuantMode::kQ4:
+      return "q4";
+    case DenseQuantMode::kBf16:
+    default:
+      return "bf16";
+  }
+}
+
 std::vector<std::uint8_t> CompatibilityIdentity(
-    std::string_view artifact_fingerprint, std::uint32_t max_context) {
+    std::string_view artifact_fingerprint, std::uint32_t max_context,
+    DenseQuantMode dense_quant) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "nemochonk disk cache requires an artifact fingerprint");
@@ -68,6 +81,9 @@ std::vector<std::uint8_t> CompatibilityIdentity(
      << "state_abi=" << kStateAbi << '\n'
      << "payload_layout=nemochonk-rocm-v1-f16-mqa-idx-f32-gdp\n"
      << "context_tokens=" << max_context << '\n';
+  if (dense_quant != DenseQuantMode::kBf16) {
+    id << "dense_quant=" << DenseQuantName(dense_quant) << '\n';
+  }
   const std::string s = id.str();
   return {s.begin(), s.end()};
 }
@@ -383,7 +399,8 @@ public:
     component_identity_ =
         artifact_fingerprint.empty()
             ? ProcessIdentity(model_.get(), max_context_)
-            : CompatibilityIdentity(artifact_fingerprint, max_context_);
+            : CompatibilityIdentity(artifact_fingerprint, max_context_,
+                                    model_->dense_quant());
   }
 
   [[nodiscard]] std::string ToolDialectId() const override {
@@ -953,6 +970,21 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
     effort_opt = *val;
   }
 
+  DenseQuantMode dense_quant_opt = DenseQuantMode::kBf16;
+  if (const auto* val = ext::FindOption<std::string>(options.provider_options,
+                                                     "--dense-quant")) {
+    if (*val == "bf16") {
+      dense_quant_opt = DenseQuantMode::kBf16;
+    } else if (*val == "q8") {
+      dense_quant_opt = DenseQuantMode::kQ8;
+    } else if (*val == "q4") {
+      dense_quant_opt = DenseQuantMode::kQ4;
+    } else {
+      set_error("--dense-quant must be bf16, q8, or q4");
+      return nullptr;
+    }
+  }
+
   std::shared_ptr<const core::GgufReader> reader = options.reader;
   if (!reader) {
     std::string open_err;
@@ -967,7 +999,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
   }
 
   std::string load_err;
-  auto loaded = Model::Load(options.model_path, &load_err);
+  auto loaded = Model::Load(options.model_path, &load_err, dense_quant_opt);
   if (!loaded) {
     set_error("Failed to load nemochonk: " + load_err);
     return nullptr;
@@ -1035,6 +1067,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
         "loader", "event=nemochonk_loaded resident_bytes=" +
                       std::to_string(model->weight_bytes() +
                                      (vision ? vision->resident_bytes() : 0u)) +
+                      " dense_quant=" + DenseQuantName(model->dense_quant()) +
                       " context=" + std::to_string(max_context) +
                       " mtp=" + (use_mtp ? "on" : "off") +
                       " mtp_drafts=" +

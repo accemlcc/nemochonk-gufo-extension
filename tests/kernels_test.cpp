@@ -652,6 +652,176 @@ void TestMxfp4Moe(std::mt19937& rng) {
   CHECK_HIP(hipFree(gs.mid_buf));
 }
 
+void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  auto h2f = [](std::uint16_t u) -> float {
+    __half h;
+    std::memcpy(static_cast<void*>(&h), &u, 2);
+    return __half2float(h);
+  };
+  auto clamp_relu_sqr = [](float v, float lim) -> float {
+    if (v <= 0.0f) return 0.0f;
+    float c = lim * std::tanh(v / lim);
+    return c * c;
+  };
+
+  for (int out_dim : {256, 1280}) {
+    const int in_dim = 1024;
+    const std::size_t n_blocks = std::size_t(out_dim) * (in_dim / 32);
+    std::vector<std::uint16_t> w_bf16(std::size_t(out_dim) * in_dim);
+    for (auto& v : w_bf16) v = HostF32ToBf16(dist(rng));
+
+    auto* d_wbf = ToDev(w_bf16);
+    Q8SoA q8{DevAlloc<std::int8_t>(std::size_t(out_dim) * in_dim),
+             DevAlloc<std::uint16_t>(n_blocks)};
+    Q4SoA q4{DevAlloc<std::uint8_t>(n_blocks * 16),
+             DevAlloc<std::uint16_t>(n_blocks)};
+    auto* d_deq = DevAlloc<std::uint16_t>(std::size_t(out_dim) * in_dim);
+
+    assert(LaunchQuantizeBf16ToQ8SoA(d_wbf, q8, out_dim, in_dim, nullptr));
+    assert(LaunchQuantizeBf16ToQ4SoA(d_wbf, q4, out_dim, in_dim, nullptr));
+    assert(LaunchDequantQ8ToBf16(q8, d_deq, out_dim, in_dim, nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto q8_deq_bf = FromDev(d_deq, w_bf16.size());
+    assert(LaunchDequantQ4ToBf16(q4, d_deq, out_dim, in_dim, nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto q4_deq_bf = FromDev(d_deq, w_bf16.size());
+
+    // Exact dequantized FP32 weights on CPU from Q8 and Q4 buffers
+    const auto q8_qs = FromDev(q8.qs, w_bf16.size());
+    const auto q8_sc = FromDev(q8.scales, n_blocks);
+    const auto q4_qs = FromDev(q4.qs, n_blocks * 16);
+    const auto q4_sc = FromDev(q4.scales, n_blocks);
+
+    std::vector<float> w_q8_f(w_bf16.size()), w_q4_f(w_bf16.size());
+    float max_q8_deq_diff = 0.0f, max_q4_deq_diff = 0.0f;
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+      const float s8 = h2f(q8_sc[b]);
+      const float s4 = h2f(q4_sc[b]);
+      for (int i = 0; i < 32; ++i) {
+        const std::size_t idx = b * 32 + i;
+        w_q8_f[idx] = float(q8_qs[idx]) * s8;
+        max_q8_deq_diff = std::max(
+            max_q8_deq_diff, std::fabs(HostBf16ToF32(q8_deq_bf[idx]) - w_q8_f[idx]));
+      }
+      for (int j = 0; j < 16; ++j) {
+        const std::uint8_t byte = q4_qs[b * 16 + j];
+        const int lo = static_cast<int>(byte & 0x0f) - 8;
+        const int hi = static_cast<int>(byte >> 4) - 8;
+        const std::size_t i0 = b * 32 + j;
+        const std::size_t i1 = b * 32 + 16 + j;
+        w_q4_f[i0] = float(lo) * s4;
+        w_q4_f[i1] = float(hi) * s4;
+        max_q4_deq_diff = std::max(
+            max_q4_deq_diff, std::fabs(HostBf16ToF32(q4_deq_bf[i0]) - w_q4_f[i0]));
+        max_q4_deq_diff = std::max(
+            max_q4_deq_diff, std::fabs(HostBf16ToF32(q4_deq_bf[i1]) - w_q4_f[i1]));
+      }
+    }
+    if (out_dim == 256) {
+      AssertErr("Q8 Dequant->BF16 vs exact", max_q8_deq_diff, 3e-3f);
+      AssertErr("Q4 Dequant->BF16 vs exact", max_q4_deq_diff, 3e-3f);
+    }
+
+    for (int N : {1, 4, 6, 32}) {
+      std::vector<float> x(std::size_t(N) * in_dim);
+      std::vector<float> y_init(std::size_t(N) * out_dim);
+      for (auto& v : x) v = dist(rng);
+      for (auto& v : y_init) v = dist(rng);
+
+      auto* d_x = ToDev(x);
+      auto* d_y = ToDev(y_init);
+      auto* d_xbf = DevAlloc<std::uint16_t>(std::size_t(N) * in_dim);
+      const bool add_y = (N == 4);
+      const float relu_lim = (N == 1 && out_dim == 1280) ? 16.0f : 0.0f;
+
+      for (int mode = 0; mode < 2; ++mode) {
+        const DenseWeight dw =
+            (mode == 0) ? DenseWeight::FromQ8(q8) : DenseWeight::FromQ4(q4);
+        const auto& wf = (mode == 0) ? w_q8_f : w_q4_f;
+        const auto& wbf_deq = (mode == 0) ? q8_deq_bf : q4_deq_bf;
+        CHECK_HIP(hipMemcpy(d_y, y_init.data(), y_init.size() * sizeof(float),
+                            hipMemcpyHostToDevice));
+        assert(LaunchDenseLinear(blas, dw, d_x, d_y, d_xbf, d_deq, N, in_dim,
+                                 out_dim, add_y, nullptr, relu_lim));
+        CHECK_HIP(hipDeviceSynchronize());
+        const auto got = FromDev(d_y, y_init.size());
+
+        std::vector<float> ref(y_init.size(), 0.0f);
+        for (int t = 0; t < N; ++t) {
+          for (int o = 0; o < out_dim; ++o) {
+            double acc = 0.0;
+            for (int i = 0; i < in_dim; ++i) {
+              const float xv =
+                  (N > 8) ? HostBf16ToF32(HostF32ToBf16(x[t * in_dim + i]))
+                          : x[t * in_dim + i];
+              const float wv =
+                  (N > 8) ? HostBf16ToF32(wbf_deq[std::size_t(o) * in_dim + i])
+                          : wf[std::size_t(o) * in_dim + i];
+              acc += double(wv) * xv;
+            }
+            float val = static_cast<float>(acc);
+            if (relu_lim > 0.0f) val = clamp_relu_sqr(val, relu_lim);
+            if (add_y) val += y_init[t * out_dim + o];
+            ref[t * out_dim + o] = val;
+          }
+        }
+        char label[64];
+        std::snprintf(label, sizeof(label), "%sLinear O=%d N=%d",
+                      mode == 0 ? "Q8" : "Q4", out_dim, N);
+        AssertErr(label, MaxAbsErr(got, ref), 5e-4f);
+      }
+
+      // MultiLinear check at N=1, 4 for out_dim=256 (3 outputs)
+      if (out_dim == 256 && (N == 1 || N == 4)) {
+        auto* d_y0 = DevAlloc<float>(std::size_t(N) * 64);
+        auto* d_y1 = DevAlloc<float>(std::size_t(N) * 128);
+        auto* d_y2 = DevAlloc<float>(std::size_t(N) * 64);
+        for (int mode = 0; mode < 2; ++mode) {
+          const DenseWeight dw =
+              (mode == 0) ? DenseWeight::FromQ8(q8) : DenseWeight::FromQ4(q4);
+          const auto& wf = (mode == 0) ? w_q8_f : w_q4_f;
+          MultiDenseProj mp{};
+          mp.count = 3;
+          mp.w[0] = dw; mp.y[0] = d_y0; mp.out_dim[0] = 64;
+          mp.w[1] = dw; mp.y[1] = d_y1; mp.out_dim[1] = 128;
+          mp.w[2] = dw; mp.y[2] = d_y2; mp.out_dim[2] = 64;
+          assert(LaunchDenseMultiLinear(mp, d_x, N, in_dim, nullptr));
+          CHECK_HIP(hipDeviceSynchronize());
+          const auto g1 = FromDev(d_y1, std::size_t(N) * 128);
+          std::vector<float> r1(std::size_t(N) * 128, 0.0f);
+          for (int t = 0; t < N; ++t) {
+            for (int o = 0; o < 128; ++o) {
+              double acc = 0.0;
+              for (int i = 0; i < in_dim; ++i)
+                acc += double(wf[std::size_t(o) * in_dim + i]) * x[t * in_dim + i];
+              r1[t * 128 + o] = float(acc);
+            }
+          }
+          char label[64];
+          std::snprintf(label, sizeof(label), "%sMultiLinear N=%d",
+                        mode == 0 ? "Q8" : "Q4", N);
+          AssertErr(label, MaxAbsErr(g1, r1), 5e-4f);
+        }
+        CHECK_HIP(hipFree(d_y0));
+        CHECK_HIP(hipFree(d_y1));
+        CHECK_HIP(hipFree(d_y2));
+      }
+
+      CHECK_HIP(hipFree(d_x));
+      CHECK_HIP(hipFree(d_y));
+      CHECK_HIP(hipFree(d_xbf));
+    }
+
+    CHECK_HIP(hipFree(d_wbf));
+    CHECK_HIP(hipFree(q8.qs));
+    CHECK_HIP(hipFree(q8.scales));
+    CHECK_HIP(hipFree(q4.qs));
+    CHECK_HIP(hipFree(q4.scales));
+    CHECK_HIP(hipFree(d_deq));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -667,6 +837,7 @@ int main() {
   std::printf("Running nemochonk_kernels_test on gfx1151...\n");
   TestHyperConnections(rng);
   TestBf16Linear(blas, rng);
+  TestDenseQuantLinear(blas, rng);
   TestGdp(rng);
   TestIndexerAndMqa(rng);
   TestMxfp4Moe(rng);
