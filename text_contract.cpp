@@ -44,9 +44,11 @@ ext::ToolDialect ToolDialect() {
 }
 
 sampling::TextSamplingDefaults SamplingDefaults() {
+  // Official mistralai/NemoChonk-Nano-95B-A7B-Preview HuggingFace card defaults.
   sampling::TextSamplingValues values;
-  values.temperature = 0.7F;
-  values.top_p = 0.95F;
+  values.temperature = 1.0F;
+  values.top_p = 1.0F;
+  values.min_p = 0.005F;
   return {values, values, values};
 }
 
