@@ -163,6 +163,14 @@ bool LaunchHcReadRmsNorm(const float* streams, const float* hc_w,
                          const float* norm_w, float* out, int n_tokens, int d,
                          float eps, hipStream_t stream);
 
+// Fused dual read+RMSNorm for MoE layers: reads streams[t, 0..2, d] ONCE and
+// produces both out_a (hc_w_a, norm_w_a) and out_b (hc_w_b, norm_w_b).
+bool LaunchHcReadRmsNormPair(const float* streams, const float* hc_w_a,
+                             const float* norm_w_a, float* out_a,
+                             const float* hc_w_b, const float* norm_w_b,
+                             float* out_b, int n_tokens, int d, float eps,
+                             hipStream_t stream);
+
 // In-place: streams[t, i, d] = sum_j mix[i*3+j]*streams[t, j, d] + w[i]*update[t, d].
 bool LaunchHcWrite(float* streams, const float* mix_3x3, const float* hc_w,
                    const float* update, int n_tokens, int d,
@@ -197,6 +205,19 @@ bool LaunchGdpConv1dSilu(const float* q_in, const float* k_in,
                          bool update_state, hipStream_t stream,
                          float* step_conv_out = nullptr);
 
+// Workspace for chunkwise-parallel GDP prefill recurrence (C_tok = 16, B = 48).
+struct GdpChunkScratch {
+  static constexpr int kChunkTokens = 16;
+  static constexpr int kChunkSub = 48;  // 3 * kChunkTokens
+  float* u{nullptr};             // [n_heads * max_chunks, 48, 64] F32
+  std::uint16_t* w{nullptr};     // [n_heads * max_chunks, 48, 128] BF16
+  std::uint16_t* k_t{nullptr};   // [n_heads * max_chunks, 128, 48] BF16 (K_tilde^T)
+  std::uint16_t* q_d{nullptr};   // [n_heads * max_chunks, 16, 128] BF16 (Q_dec)
+  std::uint16_t* a_qk{nullptr};  // [n_heads * max_chunks, 16, 48] BF16
+  float* g_end{nullptr};         // [n_heads * max_chunks] F32
+  int max_chunks{0};
+};
+
 // Register-resident 3-step Householder Gated DeltaProduct recurrence.
 // State layout: ssm_state [n_heads=24, d_state=128, v_head_dim=64] F32.
 // mixed_qkv: [n_tokens, 16896] (q: [24,128], k: [3,24,128], v: [3,24,64]).
@@ -204,12 +225,15 @@ bool LaunchGdpConv1dSilu(const float* q_in, const float* k_in,
 // ssm_a: [24], ssm_dt_b: [24].
 // out: [n_tokens, 1536] ([24, 64]).
 // If step_ssm_out != nullptr, saves post-token ssm_state[t, H, D, V] for each t.
+// If chunk_scratch != nullptr and n_tokens >= 16 (and step_ssm_out == nullptr),
+// uses chunkwise-parallel WY + RDNA 3.5 WMMA propagation.
 bool LaunchGdpRecurrence(const float* mixed_qkv, const float* alpha_proj,
                          const float* beta_proj, const float* ssm_a,
                          const float* ssm_dt_b, float* ssm_state, float* out,
                          int n_tokens, int n_heads, int d_state, int v_head_dim,
                          int n_householder, float decay_min, bool update_state,
-                         hipStream_t stream, float* step_ssm_out = nullptr);
+                         hipStream_t stream, float* step_ssm_out = nullptr,
+                         const GdpChunkScratch* chunk_scratch = nullptr);
 
 // Fused: out = out * silu(gate), then per-head RMSNorm(v_head_dim, eps) * ssm_norm[n_heads*v_head_dim].
 bool LaunchGdpGateRmsNorm(float* out, const float* gate, const float* ssm_norm,

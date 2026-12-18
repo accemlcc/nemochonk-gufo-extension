@@ -282,6 +282,28 @@ std::unique_ptr<ForwardEngine> ForwardEngine::Create(
     }
   }
 
+  // Chunkwise-parallel GDP workspace for prefill (C_tok = 16, B = 48, ~65 MiB).
+  {
+    constexpr int kC = kernels::GdpChunkScratch::kChunkTokens;
+    constexpr int kB = kernels::GdpChunkScratch::kChunkSub;
+    const int max_chunks = (static_cast<int>(N) + kC - 1) / kC;
+    const std::size_t total_chunks =
+        static_cast<std::size_t>(cfg.ssm_n_group) * max_chunks;
+    eng->gdp_chunk_scratch_.max_chunks = max_chunks;
+    if (!alloc_buf(&eng->gdp_chunk_scratch_.u,
+                   total_chunks * kB * cfg.ssm_v_head_dim) ||
+        !alloc_buf(&eng->gdp_chunk_scratch_.w,
+                   total_chunks * kB * cfg.ssm_d_state) ||
+        !alloc_buf(&eng->gdp_chunk_scratch_.k_t,
+                   total_chunks * cfg.ssm_d_state * kB) ||
+        !alloc_buf(&eng->gdp_chunk_scratch_.q_d,
+                   total_chunks * kC * cfg.ssm_d_state) ||
+        !alloc_buf(&eng->gdp_chunk_scratch_.a_qk, total_chunks * kC * kB) ||
+        !alloc_buf(&eng->gdp_chunk_scratch_.g_end, total_chunks)) {
+      return nullptr;
+    }
+  }
+
   // Per-token GDP rollback buffers for VerifyTokens (kMaxVerifyTokens x 32 layers)
   eng->d_step_conv_.resize(cfg.n_gdp_layers, nullptr);
   eng->d_step_ssm_.resize(cfg.n_gdp_layers, nullptr);
@@ -566,16 +588,18 @@ bool ForwardEngine::RunChunk(SessionState* state,
     // Pre-mixer reads from 3-stream hyper-connection state.
     {
       ScopedGpuTimer tm(prof_ ? &prof_->hc_norm_ms : nullptr, stream_);
-      if (!kernels::LaunchHcReadRmsNorm(d_streams_, L.hc_attn_read, L.attn_norm,
-                                        d_cur_, N, D, cfg.rms_eps, stream_)) {
-        if (error) *error = "nemochonk: hc_attn_read failed";
-        return false;
-      }
       if (L.is_moe) {
-        if (!kernels::LaunchHcReadRmsNorm(d_streams_, L.hc_moe_read,
-                                          L.ffn_pre_exp_norm, d_shortcut_, N, D,
+        if (!kernels::LaunchHcReadRmsNormPair(
+                d_streams_, L.hc_attn_read, L.attn_norm, d_cur_, L.hc_moe_read,
+                L.ffn_pre_exp_norm, d_shortcut_, N, D, cfg.rms_eps, stream_)) {
+          if (error) *error = "nemochonk: hc_attn+moe_read failed";
+          return false;
+        }
+      } else {
+        if (!kernels::LaunchHcReadRmsNorm(d_streams_, L.hc_attn_read,
+                                          L.attn_norm, d_cur_, N, D,
                                           cfg.rms_eps, stream_)) {
-          if (error) *error = "nemochonk: hc_moe_read failed";
+          if (error) *error = "nemochonk: hc_attn_read failed";
           return false;
         }
       }
@@ -660,7 +684,8 @@ bool ForwardEngine::RunChunk(SessionState* state,
                 static_cast<int>(cfg.ssm_d_state),
                 static_cast<int>(cfg.ssm_v_head_dim),
                 static_cast<int>(cfg.ssm_householder_count), cfg.ssm_decay_min,
-                true, stream_, record_gdp_steps ? d_step_ssm_[gslot] : nullptr) ||
+                true, stream_, record_gdp_steps ? d_step_ssm_[gslot] : nullptr,
+                record_gdp_steps ? nullptr : &gdp_chunk_scratch_) ||
             !kernels::LaunchGdpGateRmsNorm(
                 d_gdp_out_, d_g_, L.ssm_norm, N,
                 static_cast<int>(cfg.ssm_n_group),

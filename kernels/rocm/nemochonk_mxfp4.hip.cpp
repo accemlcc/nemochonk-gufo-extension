@@ -1303,6 +1303,57 @@ __launch_bounds__(128, 4) __global__
   const int end = group_offsets[g + 1];
   const int cnt = min(kMaxCnt, end - start);
 
+  const int n_blocks = d_latent >> 5;
+  const std::size_t row_blocks =
+      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(n_ff_exp) +
+       static_cast<std::size_t>(row)) *
+      static_cast<std::size_t>(n_blocks);
+  const uint4* qs_row =
+      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
+  const std::uint8_t* sc_row = sc_all + row_blocks;
+
+  if (cnt == 1) {
+    const int p0 = sorted_pairs[start];
+    const float* x0 =
+        latent + static_cast<std::size_t>(p0 / top_k) * d_latent;
+    float acc = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+      acc += Mxfp4BlockDot(qs_row[b], sc_row[b], x0 + (b << 5));
+    }
+    const float sum = Wave32Sum(acc);
+    if (lane == 0) {
+      mid_out[static_cast<std::size_t>(p0) * n_ff_exp + row] =
+          ClampedReluSqrDevice(sum, clamp_limit);
+    }
+    return;
+  }
+
+  if (cnt == 2) {
+    const int p0 = sorted_pairs[start];
+    const int p1 = sorted_pairs[start + 1];
+    const float* x0 =
+        latent + static_cast<std::size_t>(p0 / top_k) * d_latent;
+    const float* x1 =
+        latent + static_cast<std::size_t>(p1 / top_k) * d_latent;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+      const uint4 qv = qs_row[b];
+      const std::uint8_t sc = sc_row[b];
+      const int off = b << 5;
+      a0 += Mxfp4BlockDot(qv, sc, x0 + off);
+      a1 += Mxfp4BlockDot(qv, sc, x1 + off);
+    }
+    const float s0 = Wave32Sum(a0);
+    const float s1 = Wave32Sum(a1);
+    if (lane == 0) {
+      mid_out[static_cast<std::size_t>(p0) * n_ff_exp + row] =
+          ClampedReluSqrDevice(s0, clamp_limit);
+      mid_out[static_cast<std::size_t>(p1) * n_ff_exp + row] =
+          ClampedReluSqrDevice(s1, clamp_limit);
+    }
+    return;
+  }
+
   __shared__ int sPair[kMaxCnt];
   __shared__ int sTok[kMaxCnt];
   if (tid < cnt) {
@@ -1316,55 +1367,28 @@ __launch_bounds__(128, 4) __global__
 #pragma unroll
   for (int c = 0; c < kMaxCnt; ++c) acc[c] = 0.0f;
 
-  const int n_blocks = d_latent >> 5;
-  const std::size_t row_blocks =
-      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(n_ff_exp) +
-       static_cast<std::size_t>(row)) *
-      static_cast<std::size_t>(n_blocks);
-  const uint4* qs_row =
-      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
-  const std::uint8_t* sc_row = sc_all + row_blocks;
-
   for (int b = lane; b < n_blocks; b += 32) {
     const uint4 qv = qs_row[b];
-    const float sc = E8M0ToFp32Half(sc_row[b]);
-    const std::uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
-    const int k_off = b << 5;
+    const std::uint8_t sc = sc_row[b];
+    const int off = b << 5;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      const std::uint32_t p = words[w];
-      const float wl0 = DecodeMxfp4Nibble(p & 0xfu) * sc;
-      const float wl1 = DecodeMxfp4Nibble((p >> 8) & 0xfu) * sc;
-      const float wl2 = DecodeMxfp4Nibble((p >> 16) & 0xfu) * sc;
-      const float wl3 = DecodeMxfp4Nibble((p >> 24) & 0xfu) * sc;
-      const float wh0 = DecodeMxfp4Nibble((p >> 4) & 0xfu) * sc;
-      const float wh1 = DecodeMxfp4Nibble((p >> 12) & 0xfu) * sc;
-      const float wh2 = DecodeMxfp4Nibble((p >> 20) & 0xfu) * sc;
-      const float wh3 = DecodeMxfp4Nibble((p >> 28) & 0xfu) * sc;
-      for (int c = 0; c < cnt; ++c) {
+    for (int c = 0; c < kMaxCnt; ++c) {
+      if (c < cnt) {
         const float* xb =
-            latent + static_cast<std::size_t>(sTok[c]) * d_latent + k_off;
-        const float4 xl = *reinterpret_cast<const float4*>(xb + w * 4);
-        const float4 xh = *reinterpret_cast<const float4*>(xb + 16 + w * 4);
-        float s = acc[c];
-        s = fmaf(wl0, xl.x, s);
-        s = fmaf(wl1, xl.y, s);
-        s = fmaf(wl2, xl.z, s);
-        s = fmaf(wl3, xl.w, s);
-        s = fmaf(wh0, xh.x, s);
-        s = fmaf(wh1, xh.y, s);
-        s = fmaf(wh2, xh.z, s);
-        s = fmaf(wh3, xh.w, s);
-        acc[c] = s;
+            latent + static_cast<std::size_t>(sTok[c]) * d_latent + off;
+        acc[c] += Mxfp4BlockDot(qv, sc, xb);
       }
     }
   }
 
-  for (int c = 0; c < cnt; ++c) {
-    const float sum = Wave32Sum(acc[c]);
-    if (lane == 0) {
-      mid_out[static_cast<std::size_t>(sPair[c]) * n_ff_exp + row] =
-          ClampedReluSqrDevice(sum, clamp_limit);
+#pragma unroll
+  for (int c = 0; c < kMaxCnt; ++c) {
+    if (c < cnt) {
+      const float sum = Wave32Sum(acc[c]);
+      if (lane == 0) {
+        mid_out[static_cast<std::size_t>(sPair[c]) * n_ff_exp + row] =
+            ClampedReluSqrDevice(sum, clamp_limit);
+      }
     }
   }
 }
@@ -1378,8 +1402,8 @@ __launch_bounds__(128, 4) __global__
         const std::int32_t* __restrict__ active_experts,
         const std::int32_t* __restrict__ group_offsets,
         const std::int32_t* __restrict__ sorted_pairs,
-        const float* __restrict__ topk_weights, float* __restrict__ down_tmp,
-        int total_pairs, int d_latent, int n_ff_exp) {
+        const float* __restrict__ topk_weights, float* __restrict__ latent_out,
+        int total_pairs, int top_k, int d_latent, int n_ff_exp) {
   const int g = static_cast<int>(blockIdx.y);
   const int n_active = group_offsets[total_pairs + 1];
   if (g >= n_active) return;
@@ -1395,6 +1419,54 @@ __launch_bounds__(128, 4) __global__
   const int end = group_offsets[g + 1];
   const int cnt = min(kMaxCnt, end - start);
 
+  const int n_blocks = n_ff_exp >> 5;  // 128
+  const std::size_t row_blocks =
+      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(d_latent) +
+       static_cast<std::size_t>(row)) *
+      static_cast<std::size_t>(n_blocks);
+  const uint4* qs_row =
+      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
+  const std::uint8_t* sc_row = sc_all + row_blocks;
+
+  if (cnt == 1) {
+    const int p0 = sorted_pairs[start];
+    const float* m0 = mid_in + static_cast<std::size_t>(p0) * n_ff_exp;
+    float acc = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+      acc += Mxfp4BlockDot(qs_row[b], sc_row[b], m0 + (b << 5));
+    }
+    const float sum = Wave32Sum(acc);
+    if (lane == 0) {
+      atomicAdd(&latent_out[static_cast<std::size_t>(p0 / top_k) * d_latent + row],
+                topk_weights[p0] * sum);
+    }
+    return;
+  }
+
+  if (cnt == 2) {
+    const int p0 = sorted_pairs[start];
+    const int p1 = sorted_pairs[start + 1];
+    const float* m0 = mid_in + static_cast<std::size_t>(p0) * n_ff_exp;
+    const float* m1 = mid_in + static_cast<std::size_t>(p1) * n_ff_exp;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+      const uint4 qv = qs_row[b];
+      const std::uint8_t sc = sc_row[b];
+      const int off = b << 5;
+      a0 += Mxfp4BlockDot(qv, sc, m0 + off);
+      a1 += Mxfp4BlockDot(qv, sc, m1 + off);
+    }
+    const float s0 = Wave32Sum(a0);
+    const float s1 = Wave32Sum(a1);
+    if (lane == 0) {
+      atomicAdd(&latent_out[static_cast<std::size_t>(p0 / top_k) * d_latent + row],
+                topk_weights[p0] * s0);
+      atomicAdd(&latent_out[static_cast<std::size_t>(p1 / top_k) * d_latent + row],
+                topk_weights[p1] * s1);
+    }
+    return;
+  }
+
   __shared__ int sPair[kMaxCnt];
   __shared__ float sWt[kMaxCnt];
   if (tid < cnt) {
@@ -1408,71 +1480,32 @@ __launch_bounds__(128, 4) __global__
 #pragma unroll
   for (int c = 0; c < kMaxCnt; ++c) acc[c] = 0.0f;
 
-  const int n_blocks = n_ff_exp >> 5;  // 128
-  const std::size_t row_blocks =
-      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(d_latent) +
-       static_cast<std::size_t>(row)) *
-      static_cast<std::size_t>(n_blocks);
-  const uint4* qs_row =
-      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
-  const std::uint8_t* sc_row = sc_all + row_blocks;
-
   for (int b = lane; b < n_blocks; b += 32) {
     const uint4 qv = qs_row[b];
-    const float sc = E8M0ToFp32Half(sc_row[b]);
-    const std::uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
-    const int k_off = b << 5;
+    const std::uint8_t sc = sc_row[b];
+    const int off = b << 5;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      const std::uint32_t p = words[w];
-      const float wl0 = DecodeMxfp4Nibble(p & 0xfu) * sc;
-      const float wl1 = DecodeMxfp4Nibble((p >> 8) & 0xfu) * sc;
-      const float wl2 = DecodeMxfp4Nibble((p >> 16) & 0xfu) * sc;
-      const float wl3 = DecodeMxfp4Nibble((p >> 24) & 0xfu) * sc;
-      const float wh0 = DecodeMxfp4Nibble((p >> 4) & 0xfu) * sc;
-      const float wh1 = DecodeMxfp4Nibble((p >> 12) & 0xfu) * sc;
-      const float wh2 = DecodeMxfp4Nibble((p >> 20) & 0xfu) * sc;
-      const float wh3 = DecodeMxfp4Nibble((p >> 28) & 0xfu) * sc;
-      for (int c = 0; c < cnt; ++c) {
+    for (int c = 0; c < kMaxCnt; ++c) {
+      if (c < cnt) {
         const float* mb =
-            mid_in + static_cast<std::size_t>(sPair[c]) * n_ff_exp + k_off;
-        const float4 xl = *reinterpret_cast<const float4*>(mb + w * 4);
-        const float4 xh = *reinterpret_cast<const float4*>(mb + 16 + w * 4);
-        float s = acc[c];
-        s = fmaf(wl0, xl.x, s);
-        s = fmaf(wl1, xl.y, s);
-        s = fmaf(wl2, xl.z, s);
-        s = fmaf(wl3, xl.w, s);
-        s = fmaf(wh0, xh.x, s);
-        s = fmaf(wh1, xh.y, s);
-        s = fmaf(wh2, xh.z, s);
-        s = fmaf(wh3, xh.w, s);
-        acc[c] = s;
+            mid_in + static_cast<std::size_t>(sPair[c]) * n_ff_exp + off;
+        acc[c] += Mxfp4BlockDot(qv, sc, mb);
       }
     }
   }
 
-  for (int c = 0; c < cnt; ++c) {
-    const float sum = Wave32Sum(acc[c]);
-    if (lane == 0) {
-      down_tmp[static_cast<std::size_t>(sPair[c]) * d_latent + row] =
-          sWt[c] * sum;
+#pragma unroll
+  for (int c = 0; c < kMaxCnt; ++c) {
+    if (c < cnt) {
+      const float sum = Wave32Sum(acc[c]);
+      if (lane == 0) {
+        atomicAdd(
+            &latent_out[static_cast<std::size_t>(sPair[c] / top_k) * d_latent +
+                        row],
+            sWt[c] * sum);
+      }
     }
   }
-}
-
-__global__ void MoeSumDownTmpKernel(const float* __restrict__ down_tmp,
-                                    float* __restrict__ latent_out,
-                                    int n_tokens, int top_k, int d_latent) {
-  const int t = static_cast<int>(blockIdx.y);
-  const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (t >= n_tokens || col >= d_latent) return;
-  float sum = 0.0f;
-  const std::size_t base = static_cast<std::size_t>(t * top_k) * d_latent + col;
-  for (int k = 0; k < top_k; ++k) {
-    sum += down_tmp[base + static_cast<std::size_t>(k) * d_latent];
-  }
-  latent_out[static_cast<std::size_t>(t) * d_latent + col] = sum;
 }
 
 // ---------------- Grouped MXFP4 MoE for Prefill (Multi-Token Weight Reuse!) ----------------
@@ -2880,6 +2913,12 @@ bool LaunchMxfp4MoeSmallGrouped(const float* latent, Mxfp4SoA up_exps,
                                    topk_weights, latent_out, n_tokens, top_k,
                                    d_latent, n_ff_exp, stream);
   }
+  if (hipMemsetAsync(latent_out, 0,
+                     static_cast<std::size_t>(n_tokens) * d_latent *
+                         sizeof(float),
+                     stream) != hipSuccess) {
+    return false;
+  }
   hipLaunchKernelGGL(MoeSmallBatchGroupKernel, dim3(1), dim3(128), 0, stream,
                      topk_ids, scratch.expert_counts, scratch.expert_offsets,
                      scratch.sorted_pair_idx, total_pairs);
@@ -2898,9 +2937,9 @@ bool LaunchMxfp4MoeSmallGrouped(const float* latent, Mxfp4SoA up_exps,
                        0, stream, scratch.mid_buf, down_exps.qs,
                        down_exps.scales, scratch.expert_counts,
                        scratch.expert_offsets, scratch.sorted_pair_idx,
-                       topk_weights, scratch.down_tmp, total_pairs, d_latent,
+                       topk_weights, latent_out, total_pairs, top_k, d_latent,
                        n_ff_exp);
-    if (hipGetLastError() != hipSuccess) return false;
+    return hipGetLastError() == hipSuccess;
   } else {
     hipLaunchKernelGGL((Mxfp4MoeSmallGroupUpActKernel<8>), up_grid, dim3(128),
                        0, stream, latent, up_exps.qs, up_exps.scales,
@@ -2912,15 +2951,10 @@ bool LaunchMxfp4MoeSmallGrouped(const float* latent, Mxfp4SoA up_exps,
                        0, stream, scratch.mid_buf, down_exps.qs,
                        down_exps.scales, scratch.expert_counts,
                        scratch.expert_offsets, scratch.sorted_pair_idx,
-                       topk_weights, scratch.down_tmp, total_pairs, d_latent,
+                       topk_weights, latent_out, total_pairs, top_k, d_latent,
                        n_ff_exp);
-    if (hipGetLastError() != hipSuccess) return false;
+    return hipGetLastError() == hipSuccess;
   }
-
-  const dim3 sum_grid((d_latent + 255) / 256, n_tokens);
-  hipLaunchKernelGGL(MoeSumDownTmpKernel, sum_grid, dim3(256), 0, stream,
-                     scratch.down_tmp, latent_out, n_tokens, top_k, d_latent);
-  return hipGetLastError() == hipSuccess;
 }
 
 bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,

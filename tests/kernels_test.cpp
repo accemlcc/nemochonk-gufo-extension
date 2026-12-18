@@ -14,6 +14,7 @@
 #include <set>
 #include <vector>
 
+#include <cfloat>
 #include "kernels/rocm/nemochonk_kernels.h"
 
 using namespace gufo::models::nemochonk::kernels;
@@ -358,9 +359,22 @@ void TestQueryKeyTiles(std::mt19937& rng) {
       return FromDev(scores, batch * stride);
     };
     const auto ref = evaluate(false);
-    assert(ref == evaluate(true));
+    const auto got = evaluate(true);
+    if (batch < 8) {
+      assert(ref == got);
+    } else {
+      float max_diff = 0.0f;
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        if (ref[i] == -FLT_MAX) {
+          assert(got[i] == -FLT_MAX);
+        } else {
+          max_diff = std::max(max_diff, std::fabs(ref[i] - got[i]));
+        }
+      }
+      assert(max_diff < 2e-3f);
+    }
   }
-  std::puts("  Query/key tiles: exact score parity at 91155 keys");
+  std::puts("  Query/key tiles + WMMA F16: parity passed at 91155 keys");
   CHECK_HIP(hipFree(k32));
   CHECK_HIP(hipFree(k16));
   CHECK_HIP(hipFree(queries));
@@ -916,6 +930,115 @@ void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
   }
 }
 
+void TestGdpChunkwiseParity(std::mt19937& rng) {
+  const int H = 4, D = 128, V = 64, R = 3;
+  const int q_dim = H * D, k_dim = R * H * D, v_dim = R * H * V;
+  const int C = q_dim + k_dim + v_dim;
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  for (int N : {16, 50, 128}) {
+    std::vector<float> mix(N * C), alpha(N * H), beta(N * R * H), ssm_a(H),
+        dt_b(H), init_state(H * D * V);
+    for (auto& x : mix) x = dist(rng);
+    for (auto& x : alpha) x = dist(rng);
+    for (auto& x : beta) x = dist(rng);
+    for (auto& x : ssm_a) x = -0.3f - std::fabs(dist(rng));
+    for (auto& x : dt_b) x = dist(rng);
+    for (auto& x : init_state) x = 0.25f * dist(rng);
+
+    auto* d_mix = ToDev(mix);
+    auto* d_alpha = ToDev(alpha);
+    auto* d_beta = ToDev(beta);
+    auto* d_a = ToDev(ssm_a);
+    auto* d_dtb = ToDev(dt_b);
+    auto* d_state_ref = ToDev(init_state);
+    auto* d_state_chk = ToDev(init_state);
+    auto* d_out_ref = DevAlloc<float>(N * H * V);
+    auto* d_out_chk = DevAlloc<float>(N * H * V);
+
+    constexpr int kC = GdpChunkScratch::kChunkTokens;
+    constexpr int kB = GdpChunkScratch::kChunkSub;
+    const int n_chunks = (N + kC - 1) / kC;
+    const std::size_t tc = static_cast<std::size_t>(H) * n_chunks;
+    GdpChunkScratch sc{};
+    sc.max_chunks = n_chunks;
+    sc.u = DevAlloc<float>(tc * kB * V);
+    sc.w = DevAlloc<std::uint16_t>(tc * kB * D);
+    sc.k_t = DevAlloc<std::uint16_t>(tc * D * kB);
+    sc.q_d = DevAlloc<std::uint16_t>(tc * kC * D);
+    sc.a_qk = DevAlloc<std::uint16_t>(tc * kC * kB);
+    sc.g_end = DevAlloc<float>(tc);
+
+    assert(LaunchGdpRecurrence(d_mix, d_alpha, d_beta, d_a, d_dtb, d_state_ref,
+                               d_out_ref, N, H, D, V, R, 0.0f, true, nullptr,
+                               nullptr, nullptr));
+    assert(LaunchGdpRecurrence(d_mix, d_alpha, d_beta, d_a, d_dtb, d_state_chk,
+                               d_out_chk, N, H, D, V, R, 0.0f, true, nullptr,
+                               nullptr, &sc));
+    CHECK_HIP(hipDeviceSynchronize());
+
+    const auto out_ref = FromDev(d_out_ref, N * H * V);
+    const auto out_chk = FromDev(d_out_chk, N * H * V);
+    const auto st_ref = FromDev(d_state_ref, H * D * V);
+    const auto st_chk = FromDev(d_state_chk, H * D * V);
+    const std::string tag = "GDP chunkwise N=" + std::to_string(N);
+    AssertErr((tag + " out").c_str(), MaxAbsErr(out_chk, out_ref), 3e-2f);
+    AssertErr((tag + " state").c_str(), MaxAbsErr(st_chk, st_ref), 3e-2f);
+
+    CHECK_HIP(hipFree(d_mix));
+    CHECK_HIP(hipFree(d_alpha));
+    CHECK_HIP(hipFree(d_beta));
+    CHECK_HIP(hipFree(d_a));
+    CHECK_HIP(hipFree(d_dtb));
+    CHECK_HIP(hipFree(d_state_ref));
+    CHECK_HIP(hipFree(d_state_chk));
+    CHECK_HIP(hipFree(d_out_ref));
+    CHECK_HIP(hipFree(d_out_chk));
+    CHECK_HIP(hipFree(sc.u));
+    CHECK_HIP(hipFree(sc.w));
+    CHECK_HIP(hipFree(sc.k_t));
+    CHECK_HIP(hipFree(sc.q_d));
+    CHECK_HIP(hipFree(sc.a_qk));
+    CHECK_HIP(hipFree(sc.g_end));
+  }
+
+  // Verify HcReadRmsNormPair against two separate HcReadRmsNorm calls (D=3072, N=512).
+  const int Np = 512, Dp = 3072;
+  std::vector<float> st(Np * 3 * Dp), wa(3), wb(3), nwa(Dp), nwb(Dp);
+  for (auto& x : st) x = dist(rng);
+  for (auto& x : wa) x = dist(rng);
+  for (auto& x : wb) x = dist(rng);
+  for (auto& x : nwa) x = 0.5f + std::fabs(dist(rng));
+  for (auto& x : nwb) x = 0.5f + std::fabs(dist(rng));
+  auto* d_st = ToDev(st);
+  auto* d_wa = ToDev(wa);
+  auto* d_wb = ToDev(wb);
+  auto* d_nwa = ToDev(nwa);
+  auto* d_nwb = ToDev(nwb);
+  auto* d_oa1 = DevAlloc<float>(Np * Dp);
+  auto* d_ob1 = DevAlloc<float>(Np * Dp);
+  auto* d_oa2 = DevAlloc<float>(Np * Dp);
+  auto* d_ob2 = DevAlloc<float>(Np * Dp);
+  assert(LaunchHcReadRmsNorm(d_st, d_wa, d_nwa, d_oa1, Np, Dp, 1e-5f, nullptr));
+  assert(LaunchHcReadRmsNorm(d_st, d_wb, d_nwb, d_ob1, Np, Dp, 1e-5f, nullptr));
+  assert(LaunchHcReadRmsNormPair(d_st, d_wa, d_nwa, d_oa2, d_wb, d_nwb, d_ob2,
+                                 Np, Dp, 1e-5f, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  AssertErr("HcReadRmsNormPair out_a",
+            MaxAbsErr(FromDev(d_oa2, Np * Dp), FromDev(d_oa1, Np * Dp)), 1e-6f);
+  AssertErr("HcReadRmsNormPair out_b",
+            MaxAbsErr(FromDev(d_ob2, Np * Dp), FromDev(d_ob1, Np * Dp)), 1e-6f);
+  CHECK_HIP(hipFree(d_st));
+  CHECK_HIP(hipFree(d_wa));
+  CHECK_HIP(hipFree(d_wb));
+  CHECK_HIP(hipFree(d_nwa));
+  CHECK_HIP(hipFree(d_nwb));
+  CHECK_HIP(hipFree(d_oa1));
+  CHECK_HIP(hipFree(d_ob1));
+  CHECK_HIP(hipFree(d_oa2));
+  CHECK_HIP(hipFree(d_ob2));
+}
+
 void TestScalarRadixTieBreak() {
   const int n_scores = 4096;
   const int top_k = 1024;
@@ -959,6 +1082,7 @@ int main() {
   TestBf16Linear(blas, rng);
   TestDenseQuantLinear(blas, rng);
   TestGdp(rng);
+  TestGdpChunkwiseParity(rng);
   TestIndexerAndMqa(rng);
   TestScalarRadixTieBreak();
   TestParallelRadix(rng);

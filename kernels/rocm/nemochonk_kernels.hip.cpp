@@ -7,6 +7,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace gufo::models::nemochonk::kernels {
 namespace {
@@ -64,6 +65,48 @@ __global__ void HcReadRmsNormKernel(const float* __restrict__ streams,
   const float* st = streams + static_cast<std::size_t>(t) * 3 * d;
   float* dst = out + static_cast<std::size_t>(t) * d;
 
+  if ((d & 3) == 0 && d <= 4096) {
+    const int d4 = d >> 2;
+    const auto* s0 = reinterpret_cast<const float4*>(st);
+    const auto* s1 = reinterpret_cast<const float4*>(st + d);
+    const auto* s2 = reinterpret_cast<const float4*>(st + 2 * d);
+    const auto* nw = reinterpret_cast<const float4*>(norm_w);
+    auto* dst4 = reinterpret_cast<float4*>(dst);
+
+    float4 vals[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int i = static_cast<int>(threadIdx.x) + k * 256;
+      if (i < d4) {
+        const float4 a = s0[i];
+        const float4 b = s1[i];
+        const float4 c = s2[i];
+        float4 v;
+        v.x = fmaf(w2, c.x, fmaf(w1, b.x, w0 * a.x));
+        v.y = fmaf(w2, c.y, fmaf(w1, b.y, w0 * a.y));
+        v.z = fmaf(w2, c.z, fmaf(w1, b.z, w0 * a.z));
+        v.w = fmaf(w2, c.w, fmaf(w1, b.w, w0 * a.w));
+        vals[k] = v;
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+      }
+    }
+    __shared__ float s_wave[8];
+    const float total = BlockSum256(ss, s_wave);
+    const float inv_rms = rsqrtf(total / static_cast<float>(d) + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int i = static_cast<int>(threadIdx.x) + k * 256;
+      if (i < d4) {
+        const float4 v = vals[k];
+        const float4 w = nw[i];
+        dst4[i] = make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
+                              v.z * inv_rms * w.z, v.w * inv_rms * w.w);
+      }
+    }
+    return;
+  }
+
   float ss = 0.0f;
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
     const float v = fmaf(w2, st[2 * d + i], fmaf(w1, st[d + i], w0 * st[i]));
@@ -76,6 +119,122 @@ __global__ void HcReadRmsNormKernel(const float* __restrict__ streams,
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
     dst[i] = dst[i] * inv_rms * norm_w[i];
   }
+}
+
+__global__ void HcReadRmsNormPairKernel(const float* __restrict__ streams,
+                                        const float* __restrict__ hc_w_a,
+                                        const float* __restrict__ norm_w_a,
+                                        float* __restrict__ out_a,
+                                        const float* __restrict__ hc_w_b,
+                                        const float* __restrict__ norm_w_b,
+                                        float* __restrict__ out_b, int n_tokens,
+                                        int d, float eps) {
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= n_tokens) return;
+
+  const float wa0 = hc_w_a[0], wa1 = hc_w_a[1], wa2 = hc_w_a[2];
+  const float wb0 = hc_w_b[0], wb1 = hc_w_b[1], wb2 = hc_w_b[2];
+  const float* st = streams + static_cast<std::size_t>(t) * 3 * d;
+  const int d4 = d >> 2;
+  const auto* s0 = reinterpret_cast<const float4*>(st);
+  const auto* s1 = reinterpret_cast<const float4*>(st + d);
+  const auto* s2 = reinterpret_cast<const float4*>(st + 2 * d);
+  const auto* nwa = reinterpret_cast<const float4*>(norm_w_a);
+  const auto* nwb = reinterpret_cast<const float4*>(norm_w_b);
+  auto* dsta = reinterpret_cast<float4*>(out_a + static_cast<std::size_t>(t) * d);
+  auto* dstb = reinterpret_cast<float4*>(out_b + static_cast<std::size_t>(t) * d);
+
+  float4 va[4];
+  float4 vb[4];
+  float ssa = 0.0f;
+  float ssb = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = static_cast<int>(threadIdx.x) + k * 256;
+    if (i < d4) {
+      const float4 x0 = s0[i];
+      const float4 x1 = s1[i];
+      const float4 x2 = s2[i];
+      float4 a;
+      a.x = fmaf(wa2, x2.x, fmaf(wa1, x1.x, wa0 * x0.x));
+      a.y = fmaf(wa2, x2.y, fmaf(wa1, x1.y, wa0 * x0.y));
+      a.z = fmaf(wa2, x2.z, fmaf(wa1, x1.z, wa0 * x0.z));
+      a.w = fmaf(wa2, x2.w, fmaf(wa1, x1.w, wa0 * x0.w));
+      float4 b;
+      b.x = fmaf(wb2, x2.x, fmaf(wb1, x1.x, wb0 * x0.x));
+      b.y = fmaf(wb2, x2.y, fmaf(wb1, x1.y, wb0 * x0.y));
+      b.z = fmaf(wb2, x2.z, fmaf(wb1, x1.z, wb0 * x0.z));
+      b.w = fmaf(wb2, x2.w, fmaf(wb1, x1.w, wb0 * x0.w));
+      va[k] = a;
+      vb[k] = b;
+      ssa = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ssa))));
+      ssb = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, ssb))));
+    }
+  }
+  __shared__ float s_wave_a[8];
+  __shared__ float s_wave_b[8];
+  const float inv_a =
+      rsqrtf(BlockSum256(ssa, s_wave_a) / static_cast<float>(d) + eps);
+  const float inv_b =
+      rsqrtf(BlockSum256(ssb, s_wave_b) / static_cast<float>(d) + eps);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int i = static_cast<int>(threadIdx.x) + k * 256;
+    if (i < d4) {
+      const float4 a = va[k];
+      const float4 b = vb[k];
+      const float4 wa = nwa[i];
+      const float4 wb = nwb[i];
+      dsta[i] = make_float4(a.x * inv_a * wa.x, a.y * inv_a * wa.y,
+                            a.z * inv_a * wa.z, a.w * inv_a * wa.w);
+      dstb[i] = make_float4(b.x * inv_b * wb.x, b.y * inv_b * wb.y,
+                            b.z * inv_b * wb.z, b.w * inv_b * wb.w);
+    }
+  }
+}
+
+__global__ void HcWriteVec4Kernel(float* __restrict__ streams,
+                                  const float* __restrict__ mix,
+                                  const float* __restrict__ hc_w,
+                                  const float* __restrict__ update,
+                                  int n_tokens, int d) {
+  const int t = static_cast<int>(blockIdx.y);
+  const int i4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int d4 = d >> 2;
+  if (t >= n_tokens || i4 >= d4) return;
+
+  float* st = streams + static_cast<std::size_t>(t) * 3 * d;
+  auto* st0 = reinterpret_cast<float4*>(st);
+  auto* st1 = reinterpret_cast<float4*>(st + d);
+  auto* st2 = reinterpret_cast<float4*>(st + 2 * d);
+  const auto* upd =
+      reinterpret_cast<const float4*>(update + static_cast<std::size_t>(t) * d);
+
+  const float4 s0 = st0[i4];
+  const float4 s1 = st1[i4];
+  const float4 s2 = st2[i4];
+  const float4 u = upd[i4];
+
+  const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+  const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+  const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+  const float w0 = hc_w[0], w1 = hc_w[1], w2 = hc_w[2];
+
+  st0[i4] = make_float4(
+      fmaf(w0, u.x, fmaf(m02, s2.x, fmaf(m01, s1.x, m00 * s0.x))),
+      fmaf(w0, u.y, fmaf(m02, s2.y, fmaf(m01, s1.y, m00 * s0.y))),
+      fmaf(w0, u.z, fmaf(m02, s2.z, fmaf(m01, s1.z, m00 * s0.z))),
+      fmaf(w0, u.w, fmaf(m02, s2.w, fmaf(m01, s1.w, m00 * s0.w))));
+  st1[i4] = make_float4(
+      fmaf(w1, u.x, fmaf(m12, s2.x, fmaf(m11, s1.x, m10 * s0.x))),
+      fmaf(w1, u.y, fmaf(m12, s2.y, fmaf(m11, s1.y, m10 * s0.y))),
+      fmaf(w1, u.z, fmaf(m12, s2.z, fmaf(m11, s1.z, m10 * s0.z))),
+      fmaf(w1, u.w, fmaf(m12, s2.w, fmaf(m11, s1.w, m10 * s0.w))));
+  st2[i4] = make_float4(
+      fmaf(w2, u.x, fmaf(m22, s2.x, fmaf(m21, s1.x, m20 * s0.x))),
+      fmaf(w2, u.y, fmaf(m22, s2.y, fmaf(m21, s1.y, m20 * s0.y))),
+      fmaf(w2, u.z, fmaf(m22, s2.z, fmaf(m21, s1.z, m20 * s0.z))),
+      fmaf(w2, u.w, fmaf(m22, s2.w, fmaf(m21, s1.w, m20 * s0.w))));
 }
 
 __global__ void HcWriteKernel(float* __restrict__ streams,
@@ -343,6 +502,145 @@ __global__ void QueryKeyTile(const float* q, const float* weights,
       for (int k = 0; k < Keys; ++k)
         if (first + k < stride)
           scores[t * stride + first + k] = first + k <= pos0 + t ? total[k] : -FLT_MAX;
+    }
+  }
+}
+
+// RDNA 3.5 FP16 WMMA Indexer scoring for prefill batches (n >= 8, heads=4, dim=128).
+// Loads 32 FP16 historical keys ONCE into LDS and scores up to 32 queries x 4 heads
+// (128 dot-128 products per key!) using native 16x16x16 FP16->FP32 WMMA.
+// Cuts idx_k_cache DRAM traffic 8x vs QueryKeyTile<4,4> at 91K-512K context!
+using IdxF16x16 = __attribute__((ext_vector_type(16))) _Float16;
+using IdxFloatx8 = __attribute__((ext_vector_type(8))) float;
+
+__device__ __forceinline__ IdxFloatx8 IdxWmmaF16(IdxF16x16 a, IdxF16x16 b,
+                                                 IdxFloatx8 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+     defined(__gfx1152__) || defined(__gfx1153__))
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+  (void)a;
+  (void)b;
+  return c;
+#endif
+}
+
+__device__ __forceinline__ IdxF16x16 LoadF16x16(const _Float16* ptr) {
+  IdxF16x16 v;
+  const uint4 lo = *reinterpret_cast<const uint4*>(ptr);
+  const uint4 hi = *reinterpret_cast<const uint4*>(ptr + 8);
+  std::memcpy(&v, &lo, 16);
+  std::memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16);
+  return v;
+}
+
+bool IsRdna3IdxDevice() {
+  static const bool cached = []() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+    return std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+  }();
+  return cached;
+}
+
+__launch_bounds__(128, 3) __global__
+    void IndexerScoreWmmaF16Kernel(const float* __restrict__ q,
+                                   const float* __restrict__ weights,
+                                   const __half* __restrict__ cache,
+                                   float* __restrict__ scores, int pos0, int n,
+                                   int stride) {
+  const int k_base = static_cast<int>(blockIdx.x) * 32;
+  const int q_base = static_cast<int>(blockIdx.y) * 32;
+  if (k_base >= stride || q_base >= n) return;
+
+  const int q_cnt = min(32, n - q_base);
+  const int k_max_valid = min(pos0 + q_base + q_cnt, stride);
+
+  const int tid = static_cast<int>(threadIdx.x);  // 0..127
+  const int wave = tid >> 5;                      // 0..3
+  const int lane = tid & 31;                      // 0..31
+  const int wm = wave >> 1;                       // 0..1 (query tile 16)
+  const int wn = wave & 1;                        // 0..1 (key tile 16)
+  const int l16 = lane & 15;
+  const int half = lane >> 4;
+
+  // 17.4 KB LDS total -> 3 WGs/CU on gfx1151.
+  __shared__ alignas(16) _Float16 sK[32][136];
+  __shared__ alignas(16) _Float16 sQ[32][136];
+
+  // Load 32 FP16 keys x 128 dims via 128-bit coalesced uint4 loads (4 per thread).
+  for (int idx = tid; idx < 32 * 16; idx += 128) {
+    const int k = idx >> 4;
+    const int c8 = (idx & 15) << 3;
+    const int gk = k_base + k;
+    if (gk < k_max_valid) {
+      *reinterpret_cast<uint4*>(&sK[k][c8]) = *reinterpret_cast<const uint4*>(
+          cache + static_cast<std::size_t>(gk) * 128 + c8);
+    } else {
+      *reinterpret_cast<uint4*>(&sK[k][c8]) = make_uint4(0, 0, 0, 0);
+    }
+  }
+
+  const float scale = rsqrtf(512.f);
+  IdxFloatx8 total = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  for (int h = 0; h < 4; ++h) {
+    // Load 32 queries for head h (F32 -> FP16) into sQ[32][136].
+    for (int idx = tid; idx < 32 * 32; idx += 128) {
+      const int u = idx >> 5;
+      const int c4 = (idx & 31) << 2;
+      _Float16* dst = &sQ[u][c4];
+      if (u < q_cnt) {
+        const float4 qv = *reinterpret_cast<const float4*>(
+            q + (static_cast<std::size_t>(q_base + u) * 4 + h) * 128 + c4);
+        dst[0] = static_cast<_Float16>(qv.x);
+        dst[1] = static_cast<_Float16>(qv.y);
+        dst[2] = static_cast<_Float16>(qv.z);
+        dst[3] = static_cast<_Float16>(qv.w);
+      } else {
+        dst[0] = static_cast<_Float16>(0.f);
+        dst[1] = static_cast<_Float16>(0.f);
+        dst[2] = static_cast<_Float16>(0.f);
+        dst[3] = static_cast<_Float16>(0.f);
+      }
+    }
+    __syncthreads();
+
+    IdxFloatx8 dot = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const _Float16* q_row = &sQ[wm * 16 + l16][0];
+    const _Float16* k_row = &sK[wn * 16 + l16][0];
+#pragma unroll 1
+    for (int k0 = 0; k0 < 128; k0 += 16) {
+      const IdxF16x16 a = LoadF16x16(q_row + k0);
+      const IdxF16x16 b = LoadF16x16(k_row + k0);
+      dot = IdxWmmaF16(a, b, dot);
+    }
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int u = wm * 16 + 2 * r + half;
+      if (u < q_cnt) {
+        const float w = weights[(q_base + u) * 4 + h] * scale;
+        total[r] = fmaf(fmaxf(dot[r], 0.f), w, total[r]);
+      }
+    }
+    __syncthreads();
+  }
+
+  const int gk = k_base + wn * 16 + l16;
+  if (gk < stride) {
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int u = wm * 16 + 2 * r + half;
+      if (u < q_cnt) {
+        const int t = q_base + u;
+        scores[static_cast<std::size_t>(t) * stride + gk] =
+            (gk <= pos0 + t) ? total[r] : -FLT_MAX;
+      }
     }
   }
 }
@@ -989,10 +1287,35 @@ bool LaunchHcReadRmsNorm(const float* streams, const float* hc_w,
   return hipGetLastError() == hipSuccess;
 }
 
+bool LaunchHcReadRmsNormPair(const float* streams, const float* hc_w_a,
+                             const float* norm_w_a, float* out_a,
+                             const float* hc_w_b, const float* norm_w_b,
+                             float* out_b, int n_tokens, int d, float eps,
+                             hipStream_t stream) {
+  if (n_tokens <= 0) return true;
+  if ((d & 3) == 0 && d <= 4096) {
+    hipLaunchKernelGGL(HcReadRmsNormPairKernel, dim3(n_tokens), dim3(256), 0,
+                       stream, streams, hc_w_a, norm_w_a, out_a, hc_w_b,
+                       norm_w_b, out_b, n_tokens, d, eps);
+    return hipGetLastError() == hipSuccess;
+  }
+  return LaunchHcReadRmsNorm(streams, hc_w_a, norm_w_a, out_a, n_tokens, d, eps,
+                             stream) &&
+         LaunchHcReadRmsNorm(streams, hc_w_b, norm_w_b, out_b, n_tokens, d, eps,
+                             stream);
+}
+
 bool LaunchHcWrite(float* streams, const float* mix_3x3, const float* hc_w,
                    const float* update, int n_tokens, int d,
                    hipStream_t stream) {
   if (n_tokens <= 0) return true;
+  if ((d & 3) == 0) {
+    const int d4 = d >> 2;
+    hipLaunchKernelGGL(HcWriteVec4Kernel, dim3((d4 + 255) / 256, n_tokens),
+                       dim3(256), 0, stream, streams, mix_3x3, hc_w, update,
+                       n_tokens, d);
+    return hipGetLastError() == hipSuccess;
+  }
   hipLaunchKernelGGL(HcWriteKernel, dim3((d + 255) / 256, n_tokens), dim3(256),
                      0, stream, streams, mix_3x3, hc_w, update, n_tokens, d);
   return hipGetLastError() == hipSuccess;
@@ -1074,6 +1397,13 @@ bool LaunchIndexerScores(const float* q, const float* weights,
   const auto* cache = reinterpret_cast<const __half*>(keys);
   const int blocks = (stride + 7) / 8;
   if (tiled && heads == 4 && dim == 128) {
+    if (n >= 8 && IsRdna3IdxDevice() &&
+        (reinterpret_cast<std::uintptr_t>(keys) & 15) == 0) {
+      const dim3 grid((stride + 31) / 32, (n + 31) / 32);
+      hipLaunchKernelGGL(IndexerScoreWmmaF16Kernel, grid, dim3(128), 0, stream,
+                         q, weights, cache, scores, pos0, n, stride);
+      return hipGetLastError() == hipSuccess;
+    }
     const int groups = (stride + 31) / 32;
     if (n == 1) {
       hipLaunchKernelGGL((QueryKeyTile<4, 1>), dim3(groups), dim3(256), 0,

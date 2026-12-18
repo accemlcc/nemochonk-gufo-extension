@@ -374,6 +374,7 @@ private:
   float* d_beta_{nullptr};
   float* d_gdp_mixed_{nullptr};
   float* d_gdp_out_{nullptr};
+  kernels::GdpChunkScratch gdp_chunk_scratch_{};
   float* d_idx_qnorm_{nullptr};
   float* d_idx_q_{nullptr};
   float* d_idx_k_{nullptr};
