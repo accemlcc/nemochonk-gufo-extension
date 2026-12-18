@@ -18,6 +18,20 @@ inline std::size_t Align256(std::size_t n) noexcept {
   return (n + 255u) & ~std::size_t{255u};
 }
 
+bool ValidateTokenIds(std::span<const std::int32_t> tokens,
+                      std::uint32_t vocab_size, std::string* error) {
+  for (const std::int32_t tok : tokens) {
+    if (tok < 0 || static_cast<std::uint32_t>(tok) >= vocab_size) {
+      if (error) {
+        *error = "nemochonk: token ID " + std::to_string(tok) +
+                 " out of vocab range [0, " + std::to_string(vocab_size) + ")";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 struct ScopedGpuTimer {
   double* dst{nullptr};
   hipStream_t stream{nullptr};
@@ -782,6 +796,7 @@ bool ForwardEngine::ForwardTrunk(SessionState* state,
     return false;
   }
   const auto& cfg = model_.config();
+  if (!ValidateTokenIds(tokens, cfg.vocab_size, error)) return false;
   const int total_n = static_cast<int>(tokens.size());
   if (all_logits && total_n > max_logits_tokens_) {
     if (error) *error = "nemochonk: all_logits batch exceeds max_logits_tokens";
@@ -865,6 +880,7 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
   }
   if (tokens.empty()) return true;
   const auto& cfg = model_.config();
+  if (!ValidateTokenIds(tokens, cfg.vocab_size, error)) return false;
   const auto& L = model_.mtp_layer();
   const int N = static_cast<int>(tokens.size());
   const int D = static_cast<int>(cfg.d_model);
@@ -999,6 +1015,10 @@ bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
     return false;
   }
   const auto& cfg = model_.config();
+  if (!ValidateTokenIds(std::span<const std::int32_t>(&token, 1),
+                        cfg.vocab_size, error)) {
+    return false;
+  }
   const auto& L = model_.mtp_layer();
   const int D = static_cast<int>(cfg.d_model);
   if (state->mtp_pos + 1u > state->max_ctx) {

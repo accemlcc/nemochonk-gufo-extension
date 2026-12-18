@@ -2575,7 +2575,9 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
       for (int t0 = 0; t0 < n_tokens; t0 += 8) {
         const int chunk = std::min(8, n_tokens - t0);
         hipLaunchKernelGGL((Q8GemvSmallBatchKernel<8, false>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x + static_cast<std::size_t>(t0) * in_dim, y + static_cast<std::size_t>(t0) * out_dim, chunk, in_dim, out_dim, add_to_y, relu_clamp);
+        if (hipGetLastError() != hipSuccess) return false;
       }
+      return true;
     }
     return hipGetLastError() == hipSuccess;
   }
@@ -2608,7 +2610,9 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
     for (int t0 = 0; t0 < n_tokens; t0 += 8) {
       const int chunk = std::min(8, n_tokens - t0);
       hipLaunchKernelGGL((Q4GemvSmallBatchKernel<8, false>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x + static_cast<std::size_t>(t0) * in_dim, y + static_cast<std::size_t>(t0) * out_dim, chunk, in_dim, out_dim, add_to_y, relu_clamp);
+      if (hipGetLastError() != hipSuccess) return false;
     }
+    return true;
   }
   return hipGetLastError() == hipSuccess;
 }
@@ -2706,7 +2710,9 @@ bool LaunchBf16Linear(void* hipblas_handle, const std::uint16_t* w_bf16,
                            x + static_cast<std::size_t>(t0) * in_dim,
                            y + static_cast<std::size_t>(t0) * out_dim, chunk,
                            in_dim, out_dim, add_to_y, relu_clamp);
+        if (hipGetLastError() != hipSuccess) return false;
       }
+      return true;
     }
     return hipGetLastError() == hipSuccess;
   }
@@ -2808,7 +2814,9 @@ bool LaunchF32Linear(void* hipblas_handle, const float* w_f32, const float* x,
                            x + static_cast<std::size_t>(t0) * in_dim,
                            y + static_cast<std::size_t>(t0) * out_dim, chunk,
                            in_dim, out_dim, add_to_y);
+        if (hipGetLastError() != hipSuccess) return false;
       }
+      return true;
     }
     return hipGetLastError() == hipSuccess;
   }
@@ -2875,6 +2883,7 @@ bool LaunchMxfp4MoeSmallGrouped(const float* latent, Mxfp4SoA up_exps,
   hipLaunchKernelGGL(MoeSmallBatchGroupKernel, dim3(1), dim3(128), 0, stream,
                      topk_ids, scratch.expert_counts, scratch.expert_offsets,
                      scratch.sorted_pair_idx, total_pairs);
+  if (hipGetLastError() != hipSuccess) return false;
 
   const dim3 up_grid((n_ff_exp + 3) / 4, total_pairs);
   const dim3 down_grid((d_latent + 3) / 4, total_pairs);
@@ -2884,24 +2893,28 @@ bool LaunchMxfp4MoeSmallGrouped(const float* latent, Mxfp4SoA up_exps,
                        scratch.expert_counts, scratch.expert_offsets,
                        scratch.sorted_pair_idx, scratch.mid_buf, total_pairs,
                        top_k, d_latent, n_ff_exp, clamp_limit);
+    if (hipGetLastError() != hipSuccess) return false;
     hipLaunchKernelGGL((Mxfp4MoeSmallGroupDownKernel<4>), down_grid, dim3(128),
                        0, stream, scratch.mid_buf, down_exps.qs,
                        down_exps.scales, scratch.expert_counts,
                        scratch.expert_offsets, scratch.sorted_pair_idx,
                        topk_weights, scratch.down_tmp, total_pairs, d_latent,
                        n_ff_exp);
+    if (hipGetLastError() != hipSuccess) return false;
   } else {
     hipLaunchKernelGGL((Mxfp4MoeSmallGroupUpActKernel<8>), up_grid, dim3(128),
                        0, stream, latent, up_exps.qs, up_exps.scales,
                        scratch.expert_counts, scratch.expert_offsets,
                        scratch.sorted_pair_idx, scratch.mid_buf, total_pairs,
                        top_k, d_latent, n_ff_exp, clamp_limit);
+    if (hipGetLastError() != hipSuccess) return false;
     hipLaunchKernelGGL((Mxfp4MoeSmallGroupDownKernel<8>), down_grid, dim3(128),
                        0, stream, scratch.mid_buf, down_exps.qs,
                        down_exps.scales, scratch.expert_counts,
                        scratch.expert_offsets, scratch.sorted_pair_idx,
                        topk_weights, scratch.down_tmp, total_pairs, d_latent,
                        n_ff_exp);
+    if (hipGetLastError() != hipSuccess) return false;
   }
 
   const dim3 sum_grid((d_latent + 255) / 256, n_tokens);
@@ -2933,11 +2946,14 @@ bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
   hipLaunchKernelGGL(MoeCountExpertsKernel, dim3(p_blocks), dim3(256), 0,
                      stream, topk_ids, scratch.expert_counts, total_pairs,
                      n_experts);
+  if (hipGetLastError() != hipSuccess) return false;
   hipLaunchKernelGGL(MoePrefixSumKernel, dim3(1), dim3(1), 0, stream,
                      scratch.expert_counts, scratch.expert_offsets, n_experts);
+  if (hipGetLastError() != hipSuccess) return false;
   hipLaunchKernelGGL(MoeScatterPairsKernel, dim3(p_blocks), dim3(256), 0,
                      stream, topk_ids, scratch.expert_counts,
                      scratch.sorted_pair_idx, total_pairs, n_experts);
+  if (hipGetLastError() != hipSuccess) return false;
 
   if (IsRdna3Device() && (d_latent & 127) == 0 && (n_ff_exp & 127) == 0) {
     if (scratch.latent_bf16 != nullptr) {
@@ -2954,6 +2970,7 @@ bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
                        up_exps.scales, scratch.expert_offsets,
                        scratch.sorted_pair_idx, mid_bf16, top_k, d_latent,
                        n_ff_exp, clamp_limit);
+    if (hipGetLastError() != hipSuccess) return false;
 
     const dim3 down_grid((d_latent + 63) / 64, n_experts);
     hipLaunchKernelGGL(Mxfp4MoeGroupedWmmaDownKernel, down_grid, dim3(128), 0,
@@ -2966,6 +2983,7 @@ bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
                        latent, up_exps.qs, up_exps.scales, scratch.expert_offsets,
                        scratch.sorted_pair_idx, scratch.mid_buf, top_k, d_latent,
                        n_ff_exp, clamp_limit);
+    if (hipGetLastError() != hipSuccess) return false;
 
     const dim3 down_grid((d_latent + 3) / 4, n_experts);
     hipLaunchKernelGGL(Mxfp4MoeGroupedDownKernel, down_grid, dim3(128), 0, stream,

@@ -1109,11 +1109,14 @@ bool LaunchIndexerSelect(const float* scores, std::int32_t* indices, int pos0,
   for (int shift = 24; shift >= 0; shift -= 8) {
     hipLaunchKernelGGL(RadixHistogram, grid, dim3(256), 0, stream, scores,
                        stride, pos0, scratch, shift);
+    if (hipGetLastError() != hipSuccess) return false;
     hipLaunchKernelGGL(RadixChoose, dim3(n), dim3(256), 0, stream,
                        scratch, blocks, shift, top_k);
+    if (hipGetLastError() != hipSuccess) return false;
   }
   hipLaunchKernelGGL(RadixGather<false>, grid, dim3(256), 0, stream,
                      scores, stride, pos0, top_k, scratch, indices);
+  if (hipGetLastError() != hipSuccess) return false;
   hipLaunchKernelGGL(RadixGather<true>, grid, dim3(256), 0, stream,
                      scores, stride, pos0, top_k, scratch, indices);
   return hipGetLastError() == hipSuccess;
@@ -1174,6 +1177,7 @@ bool LaunchArgmaxConfidence(const float* logits, int vocab_size,
   hipLaunchKernelGGL(ArgmaxConfStage1Kernel, dim3(ArgmaxScratch::kBlocks),
                      dim3(256), 0, stream, logits, vocab_size,
                      scratch.block_max, scratch.block_idx, scratch.block_sum);
+  if (hipGetLastError() != hipSuccess) return false;
   hipLaunchKernelGGL(ArgmaxConfStage2Kernel, dim3(1), dim3(256), 0, stream,
                      scratch.block_max, scratch.block_idx, scratch.block_sum,
                      ArgmaxScratch::kBlocks, scratch.out_id, scratch.out_prob);

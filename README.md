@@ -175,4 +175,4 @@ gufo prompt \
 
 ## Model Weight License
 
-This extension code is licensed under Apache-2.0 (see [LICENSE](LICENSE)). The model weights (`NemoChonk-Nano-95B-A7B-Preview`) are distributed separately by Mistral AI / ggml-org under the **Mistral 5 Ecosystem Open Weight License** (`LICENSE.md` in the model repository).
+This extension code is licensed under the MIT License (see [LICENSE](LICENSE)). The model weights (`NemoChonk-Nano-95B-A7B-Preview`) are distributed separately by Mistral AI / ggml-org under the **Mistral 5 Ecosystem Open Weight License** (`LICENSE.md` in the model repository).
