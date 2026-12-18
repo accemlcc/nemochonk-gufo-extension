@@ -58,7 +58,7 @@ std::string RenderToolCallArguments(const ext::ChatMessage::ToolCall& call) {
       }
     }
   }
-  return obj.dump();
+  return obj.dump(json::Value::Numbers::kAsParsed);
 }
 
 void AppendLiteral(std::string_view text, RenderedChatPrompt* result) {
@@ -127,27 +127,20 @@ void AppendMessageContent(const ext::ChatMessage& message, bool* prev_text,
 }
 
 void AppendToolsBlock(const std::vector<ext::ChatTool>& tools,
-                      std::string* out) {
+                      RenderedChatPrompt* result) {
+  auto* out = &result->prompt;
   out->append(T::kToolsOpen);
   out->push_back('[');
   for (std::size_t i = 0; i < tools.size(); ++i) {
     if (i > 0) out->append(", ");
     const auto& tool = tools[i];
-    if (!tool.definition_json.empty()) {
-      try {
-        json::Value parsed = json::parse(tool.definition_json);
-        if (parsed.is_object() && parsed.contains("type") &&
-            parsed.contains("function")) {
-          out->append(parsed.dump());
-          continue;
-        }
-      } catch (...) {
-      }
-    }
+    // The GGUF template rebuilds each function from these three fields.
+    // Gufo still uses definition_json (including strict) for the grammar.
     json::Value params = json::Value::object();
     if (!tool.parameters_json.empty()) {
       try {
-        params = json::parse(tool.parameters_json);
+        auto parsed = json::parse(tool.parameters_json);
+        if (parsed.is_object()) params = std::move(parsed);
       } catch (...) {
         params = json::Value::object();
       }
@@ -159,14 +152,15 @@ void AppendToolsBlock(const std::vector<ext::ChatTool>& tools,
     json::Value wrapper = json::Value::object();
     wrapper["type"] = "function";
     wrapper["function"] = std::move(fn);
-    out->append(wrapper.dump());
+    AppendLiteral(wrapper.dump(json::Value::Numbers::kAsParsed), result);
   }
   out->push_back(']');
   out->append(T::kToolsClose);
 }
 
 void AppendModelSettings(const ext::ChatRequest& request,
-                         std::string_view effort, std::string* out) {
+                         std::string_view effort, RenderedChatPrompt* result) {
+  auto* out = &result->prompt;
   json::Value settings = json::Value::object();
   if (!request.response_format_json.empty()) {
     try {
@@ -186,7 +180,7 @@ void AppendModelSettings(const ext::ChatRequest& request,
   }
   settings["reasoning_effort"] = std::string(effort);
   out->append(T::kSettingsOpen);
-  out->append(settings.dump());
+  AppendLiteral(settings.dump(json::Value::Numbers::kAsParsed), result);
   out->append(T::kSettingsClose);
 }
 
@@ -237,20 +231,30 @@ RenderedChatPrompt RenderChatPrompt(const ext::ChatRequest& request,
     if (norm_role == ext::ChatRole::kSystem) {
       out.append(T::kSystemOpen);
       AppendMessageContent(msg, &text_state, &result);
+      // Gufo may supply only a suffix for structured output instructions.
+      AppendLiteral(msg.framing_suffix, &result);
       out.append(T::kSystemClose);
     } else if (norm_role == ext::ChatRole::kUser) {
       if (first_user) {
         first_user = false;
         if (emit_tools) {
-          AppendToolsBlock(request.tools, &out);
+          AppendToolsBlock(request.tools, &result);
         }
-        AppendModelSettings(request, effort, &out);
+        AppendModelSettings(request, effort, &result);
         result.shared_prefix_bytes = out.size();
+      }
+      // Agent clients can replace a trailing text question while retaining
+      // the entire conversation. Never split a grouped user turn or an image.
+      if (first && last && i > 0 && i + 1 == msgs.size() &&
+          (prev_role == ext::ChatRole::kAssistant ||
+           prev_role == ext::ChatRole::kTool) && msg.images.empty()) {
+        result.cache_prefix_bytes = out.size();
       }
       if (first) {
         out.append(T::kInstOpen);
       }
       AppendMessageContent(msg, &text_state, &result);
+      AppendLiteral(msg.framing_suffix, &result);
       if (last) {
         out.append(T::kInstClose);
       }
@@ -323,13 +327,15 @@ RenderedChatPrompt RenderChatPrompt(const ext::ChatRequest& request,
   // If no user message existed yet, emit tools/settings before generation.
   if (first_user) {
     if (emit_tools) {
-      AppendToolsBlock(request.tools, &out);
+      AppendToolsBlock(request.tools, &result);
     }
-    AppendModelSettings(request, effort, &out);
+    AppendModelSettings(request, effort, &result);
     result.shared_prefix_bytes = out.size();
   }
 
   if (request.reasoning.enabled.has_value() && !*request.reasoning.enabled) {
+    // The empty thought is generation framing, absent on replay.
+    if (!result.cache_prefix_bytes) result.cache_prefix_bytes = out.size();
     out.append(T::kThinkOpen);
     out.append(T::kThinkClose);
     result.initial_output_state = ext::InitialOutputState::kTextAfterThought;
@@ -338,6 +344,33 @@ RenderedChatPrompt RenderChatPrompt(const ext::ChatRequest& request,
   }
 
   return result;
+}
+
+void AppendPromptSegment(const RenderedChatPrompt& rendered,
+                         const Tokenizer& tokenizer, std::size_t begin,
+                         std::size_t end, ext::TextPreparedPrompt& prepared) {
+  const std::string_view full(rendered.prompt);
+  const auto append = [&](std::size_t until) {
+    if (until == begin) return;
+    const auto ids = tokenizer.EncodeWithSpecials(
+        full.substr(begin, until - begin), rendered.literal_spans, begin);
+    for (const auto token : ids) {
+      if (token < 0) throw std::invalid_argument("nemochonk token ID is negative");
+      prepared.tokens.push_back(static_cast<ext::TextRunnerToken>(token));
+    }
+    begin = until;
+  };
+  // Both offsets follow atomic control tokens. Encode each byte once and
+  // include any image rows already appended by the runner in both counts.
+  const auto boundary = [&](std::size_t offset, std::size_t& count) {
+    if (offset && begin <= offset && offset <= end) {
+      append(offset);
+      count = prepared.tokens.size();
+    }
+  };
+  boundary(rendered.shared_prefix_bytes, prepared.shared_prefix_tokens);
+  boundary(rendered.cache_prefix_bytes, prepared.cache_prefix_tokens);
+  append(end);
 }
 
 }  // namespace gufo::models::nemochonk

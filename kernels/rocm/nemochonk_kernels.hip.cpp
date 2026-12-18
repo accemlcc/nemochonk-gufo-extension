@@ -297,6 +297,56 @@ __launch_bounds__(256, 2) __global__
   }
 }
 
+// Each wave reuses the query registers across a tile of historical keys.
+// The four-term FMA and wave-reduction order matches the scalar kernel.
+template <int Keys, int Queries>
+__global__ void QueryKeyTile(const float* q, const float* weights,
+                             const __half* cache, float* scores, int pos0,
+                             int n, int stride) {
+  const int first = (blockIdx.x * 8 + threadIdx.x / 32) * Keys;
+  const int lane = threadIdx.x % 32;
+  const int start = blockIdx.y * Queries;
+  if (first >= stride) return;
+  const int end = min(pos0 + min(start + Queries, n), stride);
+  float keys[Keys][4];
+#pragma unroll
+  for (int k = 0; k < Keys; ++k)
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+      keys[k][m] = first + k < end
+                       ? __half2float(cache[(first + k) * 128 + m * 32 + lane])
+                       : 0.f;
+  const float scale = rsqrtf(512.f);
+#pragma unroll
+  for (int u = 0; u < Queries; ++u) {
+    const int t = start + u;
+    if (t >= n) return;
+    float total[Keys] = {};
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      float dots[Keys] = {};
+#pragma unroll
+      for (int m = 0; m < 4; ++m) {
+        const float x = q[(t * 4 + h) * 128 + m * 32 + lane];
+#pragma unroll
+        for (int k = 0; k < Keys; ++k)
+          dots[k] = fmaf(x, keys[k][m], dots[k]);
+      }
+#pragma unroll
+      for (int k = 0; k < Keys; ++k) {
+        const float dot = Wave32Sum(dots[k]);
+        total[k] = fmaf(fmaxf(dot, 0.f), weights[t * 4 + h] * scale, total[k]);
+      }
+    }
+    if (!lane) {
+#pragma unroll
+      for (int k = 0; k < Keys; ++k)
+        if (first + k < stride)
+          scores[t * stride + first + k] = first + k <= pos0 + t ? total[k] : -FLT_MAX;
+    }
+  }
+}
+
 __device__ __forceinline__ std::uint32_t FloatToOrderedU32(float f) {
   const std::uint32_t u = __float_as_uint(f);
   return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -398,6 +448,185 @@ __launch_bounds__(256, 2) __global__
 // -> 8 keys processed in parallel across the 8 waves!
 constexpr int kMqaDim = 256;
 constexpr int kMqaElemPerLane = kMqaDim / 32;  // 8
+
+// One grid per radix digit, with independent histograms for contiguous
+// partitions. Kernel boundaries on the same stream are the grid barriers.
+__global__ void RadixHistogram(const float* scores, int stride, int pos0,
+                               RadixScratch* scratch, int shift) {
+  const int t = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int valid = pos0 + t + 1;
+  auto& row = scratch[t];
+  const unsigned prefix = shift == 24 ? 0u : row.prefix;
+  const unsigned mask = shift == 24 ? 0u : ~0u << (shift + 8);
+  __shared__ unsigned bins[256];
+  bins[tid] = 0;
+  __syncthreads();
+  const int span = (valid + gridDim.x - 1) / gridDim.x;
+  const int start = blockIdx.x * span;
+  const int end = min(valid, start + span);
+  for (int j = start + tid; j < end; j += 256) {
+    const unsigned key = FloatToOrderedU32(scores[t * stride + j]);
+    if ((key & mask) == prefix) atomicAdd(&bins[(key >> shift) & 255], 1u);
+  }
+  __syncthreads();
+  row.hist[blockIdx.x][tid] = bins[tid];
+}
+
+__global__ void RadixChoose(RadixScratch* scratch, int blocks, int shift,
+                            unsigned top_k) {
+  auto& row = scratch[blockIdx.x];
+  const int tid = threadIdx.x;
+  const int bucket = 255 - tid;
+  const int wave = tid / 32;
+  const int lane = tid % 32;
+  unsigned count = 0;
+  for (int b = 0; b < blocks; ++b) count += row.hist[b][bucket];
+  unsigned inclusive = count;
+#pragma unroll
+  for (int delta = 1; delta < 32; delta *= 2) {
+    unsigned v = __shfl_up(inclusive, delta, 32);
+    if (lane >= delta) inclusive += v;
+  }
+  __shared__ unsigned totals[8];
+  __shared__ unsigned rank, prefix;
+  if (lane == 31) totals[wave] = inclusive;
+  if (tid == 0) {
+    rank = shift == 24 ? top_k : row.rank;
+    prefix = shift == 24 ? 0u : row.prefix;
+  }
+  __syncthreads();
+  for (int i = 0; i < wave; ++i) inclusive += totals[i];
+  if (inclusive >= rank && inclusive - count < rank) {
+    row.prefix = prefix | (static_cast<unsigned>(bucket) << shift);
+    row.rank = rank - (inclusive - count);
+  }
+}
+
+// Each wave owns consecutive indices. Reserve the first K-rank slots for
+// scores strictly above the threshold, then take ties in ascending key index.
+// No atomics or dependence on workgroup scheduling in the output ordering.
+template <bool Write>
+__global__ void RadixGather(const float* scores, int stride, int pos0, int top_k,
+                            RadixScratch* scratch, int* output) {
+  const int t = blockIdx.y;
+  const int valid = pos0 + t + 1;
+  const int lane = threadIdx.x % 32;
+  const int wave = blockIdx.x * 8 + threadIdx.x / 32;
+  const int waves = gridDim.x * 8;
+  const int span = (valid + waves - 1) / waves;
+  const int first = wave * span;
+  const int end = min(valid, first + span);
+  auto& row = scratch[t];
+  const unsigned threshold = row.prefix;
+  unsigned gt = 0, eq = 0;
+  if constexpr (Write) {
+    for (int i = lane; i < wave; i += 32) {
+      gt += row.greater[i];
+      eq += row.equal[i];
+    }
+#pragma unroll
+    for (int delta = 16; delta; delta /= 2) {
+      gt += __shfl_xor(gt, delta, 32);
+      eq += __shfl_xor(eq, delta, 32);
+    }
+    eq += static_cast<unsigned>(top_k) - row.rank;
+  }
+  for (int base = first; base < end; base += 32) {
+    const int j = base + lane;
+    const unsigned key = j < end ? FloatToOrderedU32(scores[t * stride + j]) : 0;
+    const unsigned high = __ballot(j < end && key > threshold);
+    const unsigned same = __ballot(j < end && key == threshold);
+    if constexpr (Write) {
+      const unsigned before = (1u << lane) - 1u;
+      if (j < end && key >= threshold) {
+        const unsigned dest = key > threshold ? gt + __popc(high & before)
+                                              : eq + __popc(same & before);
+        if (dest < static_cast<unsigned>(top_k)) output[t * top_k + dest] = j;
+      }
+    }
+    gt += __popc(high);
+    eq += __popc(same);
+  }
+  if constexpr (!Write) {
+    if (!lane) {
+      row.greater[wave] = gt;
+      row.equal[wave] = eq;
+    }
+  }
+}
+
+// Two query heads per wave share aligned 128-bit K/V loads. Eight waves
+// traverse disjoint key subsequences and merge their online softmax states.
+struct alignas(16) Half8 { __half x[8]; };
+
+__launch_bounds__(256, 2) __global__
+void PairedMqa(const float* q, const __half* k, const __half* v,
+               const int* indices, float* out, int pos0, int heads,
+               int top_k, float scale) {
+  const int t = blockIdx.y;
+  const int wave = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int base = (t * heads + 2 * blockIdx.x) * kMqaDim;
+  float query[2][8], acc[2][8] = {};
+  float mx[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {};
+#pragma unroll
+  for (int h = 0; h < 2; ++h)
+#pragma unroll
+    for (int d = 0; d < 8; ++d)
+      query[h][d] = q[base + h * kMqaDim + lane * 8 + d] * scale;
+
+  for (int i = wave; i < top_k; i += 8) {
+    const int j = indices[t * top_k + i];
+    if (j < 0 || j > pos0 + t) continue;
+    const int offset = j * kMqaDim + lane * 8;
+    Half8 key, value;
+    __builtin_memcpy(&key, __builtin_assume_aligned(k + offset, 16), 16);
+    __builtin_memcpy(&value, __builtin_assume_aligned(v + offset, 16), 16);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float dot = 0;
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+        dot = fmaf(query[h][d], __half2float(key.x[d]), dot);
+      const float score = Wave32Sum(dot);
+      const float next = fmaxf(mx[h], score);
+      const float alpha = mx[h] == -FLT_MAX ? 0.f : __expf(mx[h] - next);
+      const float p = __expf(score - next);
+      sum[h] = fmaf(sum[h], alpha, p);
+      mx[h] = next;
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+        acc[h][d] = fmaf(acc[h][d], alpha, p * __half2float(value.x[d]));
+    }
+  }
+  __shared__ float maxima[2][8], sums[2][8], partial[2][8][kMqaDim];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    if (!lane) {
+      maxima[h][wave] = mx[h];
+      sums[h][wave] = sum[h];
+    }
+#pragma unroll
+    for (int d = 0; d < 8; ++d)
+      partial[h][wave][d * 32 + lane] = acc[h][d];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    float peak = -FLT_MAX;
+    for (int w = 0; w < 8; ++w) peak = fmaxf(peak, maxima[h][w]);
+    float norm = 0, result = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const float factor = sums[h][w] > 0 ? __expf(maxima[h][w] - peak) : 0.f;
+      norm += sums[h][w] * factor;
+      result = fmaf(partial[h][w][threadIdx.x], factor, result);
+    }
+    out[base + h * kMqaDim + lane * 8 + wave] =
+        norm > 0 ? result * (1.f / norm) : 0.f;
+  }
+}
 
 __launch_bounds__(256, 2) __global__
     void MqaAttentionKernel(const float* __restrict__ q,
@@ -812,32 +1041,88 @@ bool LaunchIdxCacheAppendFp16(const float* k_idx, std::uint16_t* idx_k_cache,
   return hipGetLastError() == hipSuccess;
 }
 
+bool LaunchIndexerScores(const float* q, const float* weights,
+                         const std::uint16_t* keys, float* scores, int pos0,
+                         int n, int heads, int dim, int stride,
+                         hipStream_t stream, bool tiled) {
+  if (n <= 0) return true;
+  if (dim > 128 || stride < pos0 + n) return false;
+  const auto* cache = reinterpret_cast<const __half*>(keys);
+  const int blocks = (stride + 7) / 8;
+  if (tiled && heads == 4 && dim == 128) {
+    const int groups = (stride + 31) / 32;
+    if (n == 1) {
+      hipLaunchKernelGGL((QueryKeyTile<4, 1>), dim3(groups), dim3(256), 0,
+                         stream, q, weights, cache, scores, pos0, n, stride);
+    } else if (n == 2) {
+      hipLaunchKernelGGL((QueryKeyTile<4, 2>), dim3(groups), dim3(256), 0,
+                         stream, q, weights, cache, scores, pos0, n, stride);
+    } else {
+      hipLaunchKernelGGL((QueryKeyTile<4, 4>), dim3(groups, (n + 3) / 4),
+                         dim3(256), 0, stream, q, weights, cache, scores,
+                         pos0, n, stride);
+    }
+  } else {
+    hipLaunchKernelGGL(IndexerScoreKernel, dim3(blocks, n), dim3(256), 0,
+                       stream, q, weights, cache, scores, pos0, n, heads, dim,
+                       stride);
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
+bool LaunchIndexerSelect(const float* scores, std::int32_t* indices, int pos0,
+                         int n, int top_k, int stride, hipStream_t stream,
+                         RadixScratch* scratch) {
+  if (n <= 0) return true;
+  if (stride < pos0 + n || top_k <= 0) return false;
+  if (!scratch || pos0 < 8192 || pos0 < top_k) {
+    hipLaunchKernelGGL(IndexerRadixTopKKernel, dim3(n), dim3(256), 0, stream,
+                       scores, indices, pos0, n, top_k, stride);
+    return hipGetLastError() == hipSuccess;
+  }
+  const int blocks = std::clamp(80 / n, 4, RadixScratch::kBlocks);
+  const dim3 grid(blocks, n);
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    hipLaunchKernelGGL(RadixHistogram, grid, dim3(256), 0, stream, scores,
+                       stride, pos0, scratch, shift);
+    hipLaunchKernelGGL(RadixChoose, dim3(n), dim3(256), 0, stream,
+                       scratch, blocks, shift, top_k);
+  }
+  hipLaunchKernelGGL(RadixGather<false>, grid, dim3(256), 0, stream,
+                     scores, stride, pos0, top_k, scratch, indices);
+  hipLaunchKernelGGL(RadixGather<true>, grid, dim3(256), 0, stream,
+                     scores, stride, pos0, top_k, scratch, indices);
+  return hipGetLastError() == hipSuccess;
+}
+
 bool LaunchIndexerTopK(const float* q_idx, const float* w_idx,
                        const std::uint16_t* idx_k_cache, float* scores_scratch,
                        std::int32_t* topk_indices, int pos0, int n_tokens,
                        int idx_heads, int idx_dim, int top_k, int max_kv_len,
                        hipStream_t stream) {
-  if (n_tokens <= 0) return true;
-  if (idx_dim > 128) return false;
-  hipLaunchKernelGGL(IndexerScoreKernel,
-                     dim3((max_kv_len + 7) / 8, n_tokens), dim3(256), 0, stream,
-                     q_idx, w_idx,
-                     reinterpret_cast<const __half*>(idx_k_cache),
-                     scores_scratch, pos0, n_tokens, idx_heads, idx_dim,
-                     max_kv_len);
-  hipLaunchKernelGGL(IndexerRadixTopKKernel, dim3(n_tokens), dim3(256), 0,
-                     stream, scores_scratch, topk_indices, pos0, n_tokens,
-                     top_k, max_kv_len);
-  return hipGetLastError() == hipSuccess;
+  return LaunchIndexerScores(q_idx, w_idx, idx_k_cache, scores_scratch,
+                             pos0, n_tokens, idx_heads, idx_dim, max_kv_len,
+                             stream) &&
+         LaunchIndexerSelect(scores_scratch, topk_indices, pos0, n_tokens,
+                             top_k, max_kv_len, stream);
 }
 
 bool LaunchMqaAttention(const float* q, const std::uint16_t* k_cache,
                         const std::uint16_t* v_cache,
                         const std::int32_t* topk_indices, float* out, int pos0,
                         int n_tokens, int n_heads, int head_dim, int top_k,
-                        float scale, hipStream_t stream) {
+                        float scale, hipStream_t stream, bool paired) {
   if (n_tokens <= 0) return true;
   if (head_dim != kMqaDim) return false;
+  if (paired && topk_indices && n_heads % 2 == 0 &&
+      (reinterpret_cast<std::uintptr_t>(k_cache) & 15) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(v_cache) & 15) == 0) {
+    hipLaunchKernelGGL(PairedMqa, dim3(n_heads / 2, n_tokens), dim3(256), 0,
+                       stream, q, reinterpret_cast<const __half*>(k_cache),
+                       reinterpret_cast<const __half*>(v_cache), topk_indices,
+                       out, pos0, n_heads, top_k, scale);
+    return hipGetLastError() == hipSuccess;
+  }
   hipLaunchKernelGGL(MqaAttentionKernel, dim3(n_heads, n_tokens), dim3(256), 0,
                      stream, q, reinterpret_cast<const __half*>(k_cache),
                      reinterpret_cast<const __half*>(v_cache), topk_indices,

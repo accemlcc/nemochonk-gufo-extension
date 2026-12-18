@@ -150,10 +150,11 @@ ForwardEngine::~ForwardEngine() {
   }
 }
 
-std::unique_ptr<ForwardEngine> ForwardEngine::Create(const Model& model,
-                                                     std::uint32_t max_ctx,
-                                                     std::string* error) {
+std::unique_ptr<ForwardEngine> ForwardEngine::Create(
+    const Model& model, std::uint32_t max_ctx, std::string* error,
+    AttentionOptions attention) {
   std::unique_ptr<ForwardEngine> eng(new ForwardEngine(model, max_ctx));
+  eng->attention_ = attention;
   if (hipStreamCreate(&eng->stream_) != hipSuccess) {
     if (error) *error = "nemochonk: hipStreamCreate failed";
     return nullptr;
@@ -210,6 +211,7 @@ std::unique_ptr<ForwardEngine> ForwardEngine::Create(const Model& model,
       !alloc_buf(&eng->d_idx_w_, N * cfg.indexer_n_head) ||
       !alloc_buf(&eng->d_idx_scores_,
                  static_cast<std::size_t>(kMaxIdxScoreBatch) * max_ctx) ||
+      (attention.parallel_topk && !alloc_buf(&eng->radix_, kMaxIdxScoreBatch)) ||
       !alloc_buf(&eng->d_idx_topk_, N * cfg.indexer_top_k) ||
       !alloc_buf(&eng->d_ffn_mid_, N * max_ff) ||
       !alloc_buf(&eng->d_moe_logits_, N * cfg.n_expert) ||
@@ -297,22 +299,24 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
   const int idx_d = static_cast<int>(cfg.indexer_head_size);
   const int top_k = static_cast<int>(cfg.indexer_top_k);
 
-  // Q, K, V, and Lightning Indexer K projections (fused into 1 launch for N <= 5!)
+  // MTP synchronization only needs the cache rows for future drafts.
+  const bool cache_only = d_out == nullptr;
   if (n_tokens <= 5) {
     kernels::MultiDenseProj mp{};
-    mp.count = 4;
-    mp.w[0] = L.wq;     mp.y[0] = d_q_;     mp.out_dim[0] = q_dim;
-    mp.w[1] = L.wk;     mp.y[1] = d_k_;     mp.out_dim[1] = kv_dim;
-    mp.w[2] = L.wv;     mp.y[2] = d_v_;     mp.out_dim[2] = kv_dim;
-    mp.w[3] = L.idx_k;  mp.y[3] = d_idx_k_; mp.out_dim[3] = idx_d;
+    mp.count = cache_only ? 3 : 4;
+    mp.w[0] = L.wk;     mp.y[0] = d_k_;     mp.out_dim[0] = kv_dim;
+    mp.w[1] = L.wv;     mp.y[1] = d_v_;     mp.out_dim[1] = kv_dim;
+    mp.w[2] = L.idx_k;  mp.y[2] = d_idx_k_; mp.out_dim[2] = idx_d;
+    mp.w[3] = L.wq;     mp.y[3] = d_q_;     mp.out_dim[3] = q_dim;
     if (!kernels::LaunchDenseMultiLinear(mp, d_x_norm, n_tokens, D, stream_)) {
       if (error) *error = "nemochonk: MQA fused QKV+idxK failed";
       return false;
     }
   } else {
-    if (!kernels::LaunchDenseLinear(hipblas_, L.wq, d_x_norm, d_q_, d_bf16_tmp_,
-                                    d_w_bf16_scratch_, n_tokens, D, q_dim,
-                                    false, stream_) ||
+    if ((!cache_only &&
+         !kernels::LaunchDenseLinear(hipblas_, L.wq, d_x_norm, d_q_, d_bf16_tmp_,
+                                     d_w_bf16_scratch_, n_tokens, D, q_dim,
+                                     false, stream_)) ||
         !kernels::LaunchDenseLinear(hipblas_, L.wk, d_x_norm, d_k_, d_bf16_tmp_,
                                     d_w_bf16_scratch_, n_tokens, D, kv_dim,
                                     false, stream_) ||
@@ -342,6 +346,8 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
     return false;
   }
 
+  if (cache_only) return true;
+
   const int total_kv = pos0 + n_tokens;
   const std::int32_t* topk_ptr = nullptr;
   if (total_kv > top_k) {
@@ -359,29 +365,44 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
     }
     for (int t0 = 0; t0 < n_tokens; t0 += kMaxIdxScoreBatch) {
       const int batch = std::min(kMaxIdxScoreBatch, n_tokens - t0);
-      if (!kernels::LaunchIndexerTopK(
+      if (trace_) trace_->Record(AttentionTrace::Mark::kStart, stream_);
+      if (!kernels::LaunchIndexerScores(
               d_idx_q_ + static_cast<std::size_t>(t0) * idx_h * idx_d,
               d_idx_w_ + static_cast<std::size_t>(t0) * idx_h, idx_k_cache,
-              d_idx_scores_,
-              d_idx_topk_ + static_cast<std::size_t>(t0) * top_k, pos0 + t0,
-              batch, idx_h, idx_d, top_k, total_kv, stream_)) {
-        if (error) *error = "nemochonk: LaunchIndexerTopK failed";
+              d_idx_scores_, pos0 + t0, batch, idx_h, idx_d, total_kv,
+              stream_, attention_.tiled_scores)) {
+        if (error) *error = "nemochonk: indexer scoring failed";
         return false;
       }
+      if (trace_) trace_->Record(AttentionTrace::Mark::kScores, stream_);
+      if (!kernels::LaunchIndexerSelect(
+              d_idx_scores_, d_idx_topk_ + static_cast<std::size_t>(t0) * top_k,
+              pos0 + t0, batch, top_k, total_kv, stream_, radix_)) {
+        if (error) *error = "nemochonk: indexer selection failed";
+        return false;
+      }
+      if (trace_) trace_->Record(AttentionTrace::Mark::kTopK, stream_);
     }
     topk_ptr = d_idx_topk_;
   }
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
   // Reuse d_ffn_mid_ (size N*12288 >= N*4096) for MQA attention output before Wo!
+  if (trace_) trace_->Record(AttentionTrace::Mark::kStart, stream_);
+  const bool paired = attention_.paired_mqa &&
+                      (!attention_.paired_prefill_only || n_tokens > kMaxVerifyTokens);
   if (!kernels::LaunchMqaAttention(d_q_, k_cache, v_cache, topk_ptr, d_ffn_mid_,
                                    pos0, n_tokens,
                                    static_cast<int>(cfg.n_head), kv_dim, top_k,
-                                   scale, stream_) ||
-      !kernels::LaunchDenseLinear(hipblas_, L.wo, d_ffn_mid_, d_out,
+                                   scale, stream_, paired)) {
+    if (error) *error = "nemochonk: MQA attention failed";
+    return false;
+  }
+  if (trace_) trace_->Record(AttentionTrace::Mark::kMqa, stream_);
+  if (!kernels::LaunchDenseLinear(hipblas_, L.wo, d_ffn_mid_, d_out,
                                   d_bf16_tmp_, d_w_bf16_scratch_, n_tokens,
                                   q_dim, D, false, stream_)) {
-    if (error) *error = "nemochonk: MQA attention or Wo failed";
+    if (error) *error = "nemochonk: MQA Wo failed";
     return false;
   }
   return true;
@@ -884,6 +905,16 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
       }
     }
   }
+  const bool cache_only = !host_logits && !d_h_out;
+  const auto finish = [&]() {
+    state->mtp_pos += static_cast<std::uint32_t>(N);
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+      if (error) *error = "nemochonk: MTP sync failed";
+      return false;
+    }
+    return true;
+  };
+
   if (!kernels::LaunchMtpConcatNorms(d_cur_, L.enorm, d_h_in, L.hnorm,
                                      d_mtp_concat_, N, D, cfg.rms_eps,
                                      stream_) ||
@@ -893,9 +924,14 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
       !kernels::LaunchRmsNorm(d_mtp_x_, L.attn_norm, d_cur_, N, D, cfg.rms_eps,
                               stream_) ||
       !RunMqaBlock(L, d_cur_, state->mtp_k_cache, state->mtp_v_cache,
-                   state->mtp_idx_k_cache, d_upd_,
-                   static_cast<int>(state->mtp_pos), N, error) ||
-      !kernels::LaunchAddF32(d_mtp_x_, d_upd_, d_mtp_res_,
+                   state->mtp_idx_k_cache, cache_only ? nullptr : d_upd_,
+                   static_cast<int>(state->mtp_pos), N, error)) {
+    if (error && error->empty()) *error = "nemochonk: MTP cache update failed";
+    return false;
+  }
+  if (cache_only) return finish();
+
+  if (!kernels::LaunchAddF32(d_mtp_x_, d_upd_, d_mtp_res_,
                              static_cast<std::size_t>(N) * D, stream_) ||
       !kernels::LaunchRmsNorm(d_mtp_res_, L.ffn_norm, d_cur_, N, D, cfg.rms_eps,
                               stream_)) {
@@ -951,12 +987,7 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
     }
   }
 
-  state->mtp_pos += static_cast<std::uint32_t>(N);
-  if (hipStreamSynchronize(stream_) != hipSuccess) {
-    if (error) *error = "nemochonk: MTP sync failed";
-    return false;
-  }
-  return true;
+  return finish();
 }
 
 bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,

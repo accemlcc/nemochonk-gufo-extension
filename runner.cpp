@@ -66,7 +66,7 @@ constexpr const char* DenseQuantName(DenseQuantMode mode) noexcept {
 
 std::vector<std::uint8_t> CompatibilityIdentity(
     std::string_view artifact_fingerprint, std::uint32_t max_context,
-    DenseQuantMode dense_quant) {
+    DenseQuantMode dense_quant, std::string_view attention) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "nemochonk disk cache requires an artifact fingerprint");
@@ -81,6 +81,8 @@ std::vector<std::uint8_t> CompatibilityIdentity(
      << "state_abi=" << kStateAbi << '\n'
      << "payload_layout=nemochonk-rocm-v1-f16-mqa-idx-f32-gdp\n"
      << "context_tokens=" << max_context << '\n';
+  // Changed reduction order or equal-score selection can affect saved state.
+  if (attention != "baseline") id << "attention_v2=" << attention << '\n';
   if (dense_quant != DenseQuantMode::kBf16) {
     id << "dense_quant=" << DenseQuantName(dense_quant) << '\n';
   }
@@ -372,8 +374,9 @@ public:
                       std::shared_ptr<VisionEncoder> vision,
                       std::string model_name, std::uint32_t max_context,
                       std::string artifact_fingerprint, std::size_t sessions,
-                      bool use_mtp, std::uint32_t mtp_drafts,
-                      std::string default_reasoning_effort)
+                      bool use_mtp, std::uint32_t mtp_drafts, MtpPolicy mtp_policy,
+                      std::string default_reasoning_effort,
+                      std::string_view attention)
       : model_(std::move(model)),
         engine_(std::move(engine)),
         vision_(std::move(vision)),
@@ -383,6 +386,7 @@ public:
         sessions_(sessions),
         use_mtp_(use_mtp),
         mtp_drafts_(mtp_drafts),
+        mtp_policy_(mtp_policy),
         default_reasoning_effort_(std::move(default_reasoning_effort)),
         eos_id_(model_->tokenizer().eos()),
         tool_call_id_(model_->tokenizer().Find(NemoChonkTokens::kToolCallOpen)),
@@ -400,7 +404,7 @@ public:
         artifact_fingerprint.empty()
             ? ProcessIdentity(model_.get(), max_context_)
             : CompatibilityIdentity(artifact_fingerprint, max_context_,
-                                    model_->dense_quant());
+                                    model_->dense_quant(), attention);
   }
 
   [[nodiscard]] std::string ToolDialectId() const override {
@@ -560,21 +564,13 @@ public:
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
     const auto rendered = RenderChatPrompt(request, default_reasoning_effort_);
+    ext::TextPreparedPrompt prepared;
+    auto& tokens = prepared.tokens;
+    const auto& tokenizer = model_->tokenizer();
     if (rendered.images.empty()) {
-      auto tokens = RunnerTokens(model_->tokenizer().EncodeWithSpecials(
-          rendered.prompt, rendered.literal_spans, 0));
+      AppendPromptSegment(rendered, tokenizer, 0, rendered.prompt.size(),
+                          prepared);
       if (tokens.empty()) return std::nullopt;
-      TextPreparedPrompt prepared{std::move(tokens), nullptr};
-      if (rendered.shared_prefix_bytes > 0 &&
-          rendered.shared_prefix_bytes <= rendered.prompt.size()) {
-        prepared.shared_prefix_tokens =
-            model_->tokenizer()
-                .EncodeWithSpecials(
-                    std::string_view(rendered.prompt)
-                        .substr(0, rendered.shared_prefix_bytes),
-                    rendered.literal_spans, 0)
-                .size();
-      }
       return prepared;
     }
 
@@ -587,37 +583,14 @@ public:
           "nemochonk: tokenizer missing [IMG] or [IMG_END] control tokens");
     }
 
-    std::vector<TextRunnerToken> tokens;
     auto ctx = std::make_shared<NemoChonkImageContext>();
     ctx->vision_identity = vision_->identity();
     ctx->placeholder_id = static_cast<TextRunnerToken>(img_id_);
 
-    const std::string_view full(rendered.prompt);
     std::size_t cursor = 0;
-    std::size_t shared_prefix_tokens = 0;
-    const std::size_t shared_bytes = rendered.shared_prefix_bytes;
-
     for (const auto& img : rendered.images) {
-      if (img.prompt_offset > cursor) {
-        auto seg = RunnerTokens(model_->tokenizer().EncodeWithSpecials(
-            full.substr(cursor, img.prompt_offset - cursor),
-            rendered.literal_spans, cursor));
-        if (shared_bytes > 0 && shared_prefix_tokens == 0 &&
-            shared_bytes >= cursor && shared_bytes <= img.prompt_offset) {
-          if (shared_bytes == img.prompt_offset) {
-            shared_prefix_tokens = tokens.size() + seg.size();
-          } else {
-            shared_prefix_tokens =
-                tokens.size() +
-                model_->tokenizer()
-                    .EncodeWithSpecials(
-                        full.substr(cursor, shared_bytes - cursor),
-                        rendered.literal_spans, cursor)
-                    .size();
-          }
-        }
-        tokens.insert(tokens.end(), seg.begin(), seg.end());
-      }
+      AppendPromptSegment(rendered, tokenizer, cursor, img.prompt_offset,
+                          prepared);
       if (!img.bytes || img.bytes->empty()) {
         throw std::invalid_argument("nemochonk: empty image payload");
       }
@@ -634,16 +607,11 @@ public:
                               .digest_hex = HexDigest(pre->digest)});
       cursor = img.prompt_offset + NemoChonkTokens::kImg.size();
     }
-    if (cursor < full.size()) {
-      auto tail = RunnerTokens(model_->tokenizer().EncodeWithSpecials(
-          full.substr(cursor), rendered.literal_spans, cursor));
-      tokens.insert(tokens.end(), tail.begin(), tail.end());
-    }
+    AppendPromptSegment(rendered, tokenizer, cursor, rendered.prompt.size(),
+                        prepared);
     if (tokens.empty()) return std::nullopt;
     ctx->RebuildCacheIdentity();
-
-    TextPreparedPrompt prepared{std::move(tokens), std::move(ctx)};
-    prepared.shared_prefix_tokens = shared_prefix_tokens;
+    prepared.context = std::move(ctx);
     return prepared;
   }
 
@@ -740,7 +708,7 @@ public:
       const std::uint32_t want =
           static_cast<std::uint32_t>(std::min<std::size_t>(mtp_drafts_, room));
       if (!session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
-                            &proposals, &error, 0.50f)) {
+                            &proposals, &error, 0.50f, mtp_policy_)) {
         throw std::runtime_error("nemochonk MTP draft failed: " + error);
       }
     }
@@ -920,6 +888,7 @@ private:
   std::size_t sessions_;
   bool use_mtp_;
   std::uint32_t mtp_drafts_;
+  MtpPolicy mtp_policy_;
   std::string default_reasoning_effort_;
   std::int32_t eos_id_;
   std::int32_t tool_call_id_{-1};
@@ -960,6 +929,17 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
     return nullptr;
   }
 
+  MtpPolicy mtp_policy = MtpPolicy::kClassic;
+  if (const auto* val = ext::FindOption<std::string>(options.provider_options,
+                                                     "--mtp-policy")) {
+    if (*val == "conservative") {
+      mtp_policy = MtpPolicy::kConservative;
+    } else if (*val != "classic") {
+      set_error("--mtp-policy must be classic or conservative");
+      return nullptr;
+    }
+  }
+
   std::string effort_opt = "high";
   if (const auto* val = ext::FindOption<std::string>(options.provider_options,
                                                      "--reasoning-effort")) {
@@ -968,6 +948,16 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
       return nullptr;
     }
     effort_opt = *val;
+  }
+
+  std::string attention_name = "baseline";
+  if (const auto* val = ext::FindOption<std::string>(options.provider_options,
+                                                     "--nemochonk-attention"))
+    attention_name = *val;
+  const auto attention = ParseAttention(attention_name);
+  if (!attention) {
+    set_error("--nemochonk-attention must be baseline, topk, tiled, paired, or all");
+    return nullptr;
   }
 
   DenseQuantMode dense_quant_opt = DenseQuantMode::kBf16;
@@ -1025,7 +1015,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
     return nullptr;
   }
 
-  auto engine_unique = ForwardEngine::Create(*model, max_context, &load_err);
+  auto engine_unique = ForwardEngine::Create(*model, max_context, &load_err, *attention);
   if (!engine_unique) {
     set_error("Failed to initialize nemochonk engine: " + load_err);
     return nullptr;
@@ -1068,18 +1058,21 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
                       std::to_string(model->weight_bytes() +
                                      (vision ? vision->resident_bytes() : 0u)) +
                       " dense_quant=" + DenseQuantName(model->dense_quant()) +
+                      " attention=" + attention_name +
                       " context=" + std::to_string(max_context) +
                       " mtp=" + (use_mtp ? "on" : "off") +
                       " mtp_drafts=" +
                       std::to_string(use_mtp ? mtp_drafts_opt : 0) +
+                      " mtp_policy=" +
+                      (mtp_policy == MtpPolicy::kClassic ? "classic" : "conservative") +
                       " vision=" + (vision ? "on" : "off") +
                       " vision_bytes=" +
                       std::to_string(vision ? vision->resident_bytes() : 0u));
     return std::make_shared<NemoChonkTextRunner>(
         std::move(model), std::move(engine), std::move(vision), name,
         max_context, std::move(model_fingerprint), options.session_count,
-        use_mtp, static_cast<std::uint32_t>(mtp_drafts_opt),
-        std::move(effort_opt));
+        use_mtp, static_cast<std::uint32_t>(mtp_drafts_opt), mtp_policy,
+        std::move(effort_opt), attention_name);
   } catch (const std::exception& e) {
     set_error(std::string("nemochonk runner init failed: ") + e.what());
     return nullptr;

@@ -230,6 +230,22 @@ bool LaunchIdxCacheAppendFp16(const float* k_idx, std::uint16_t* idx_k_cache,
                               int pos0, int n_tokens, int idx_dim,
                               hipStream_t stream);
 
+struct RadixScratch {
+  static constexpr int kBlocks = 40;
+  unsigned hist[kBlocks][256];
+  unsigned greater[kBlocks * 8], equal[kBlocks * 8];
+  unsigned prefix, rank;
+};
+
+bool LaunchIndexerScores(const float* q, const float* weights,
+                         const std::uint16_t* keys, float* scores, int pos0,
+                         int n, int heads, int dim, int stride,
+                         hipStream_t stream, bool tiled = false);
+// scratch, if supplied, must have one entry per query row on this stream.
+bool LaunchIndexerSelect(const float* scores, std::int32_t* indices, int pos0,
+                         int n, int top_k, int stride, hipStream_t stream,
+                         RadixScratch* scratch = nullptr);
+
 // Computes Lightning Indexer scores for each token t in [0..n_tokens-1] at pos = pos0 + t,
 // and selects Top-K key indices [n_tokens, top_k] (int32).
 // Only needed when pos0 + n_tokens > top_k.
@@ -246,7 +262,7 @@ bool LaunchMqaAttention(const float* q, const std::uint16_t* k_cache,
                         const std::uint16_t* v_cache,
                         const std::int32_t* topk_indices, float* out, int pos0,
                         int n_tokens, int n_heads, int head_dim, int top_k,
-                        float scale, hipStream_t stream);
+                        float scale, hipStream_t stream, bool paired = false);
 
 // ---------------- Latent MoE (512 MXFP4 experts, top-10) ----------------
 

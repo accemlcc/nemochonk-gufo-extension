@@ -60,6 +60,19 @@ cmake --build build/nemochonk --target gufo nemochonk_tests --parallel
 ctest --test-dir build/nemochonk -R '^nemochonk\.' --output-on-failure
 ```
 
+### CPU checks with a local GGUF
+
+The chat test runs without model files by default. Set `NEMOCHONK_TEST_GGUF`
+to exercise the real tokenizer on a long tool result and two alternative
+follow-up questions. The test checks the token sequence, shared and stable
+prefix lengths, and simulated image rows. It reads GGUF metadata without
+loading weights onto a GPU.
+
+```bash
+NEMOCHONK_TEST_GGUF=/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  ctest --test-dir build/nemochonk -R '^nemochonk[.]chat_template$' -V
+```
+
 ## Usage
 
 ### Serve OpenAI-compatible API (with MTP + auto-discovered Pixtral Vision)
@@ -75,11 +88,81 @@ gufo serve llm \
   --reasoning-effort high
 ```
 
+### Gufo Control and cache reuse
+
+The commented NemoChonk entry in [Gufo Control's example configuration](https://github.com/accemlcc/gufo-control/blob/main/config.example.yaml)
+shows a direct launch with Q4, MTP, vision, two sessions and a 32 GiB disk
+cache. Use one managed entry per service. Direct launch leaves model selection
+in external clients such as Hermes to the operator. Decode is serial across
+sessions.
+
+The extension reports the shared system/tools/settings prefix and, when
+applicable, a stable boundary before a replaceable final text question or
+generation-only empty thought. Gufo decides which checkpoints to retain.
+To verify reuse, compare `cached_tokens`, `prefill_tokens` and `ttft_ms` in
+the server log for requests with identical history and different final
+questions. A changed system prompt, tool schema or earlier turn can shorten
+the matching prefix.
+
 ### Provider Options
 
 - `--mtp-drafts <1..7>`: Maximum tokens proposed per embedded MTP (`blk.40`) step (default `3`; confidence cutoff `0.50`).
+- `--mtp-policy <classic|conservative>`: Draft continuation policy for embedded MTP (default `classic`). `conservative` tracks cumulative prefix probability across draft steps and stops drafting further tokens once it drops below `0.90` (faster on 90K+ agent turns: `+2–3 tok/s` across real recorded turns).
 - `--reasoning-effort <low|high|max>`: Default `reasoning_effort` in `[MODEL_SETTINGS]` when the request does not specify one (default `high`).
 - `--dense-quant <bf16|q8|q4>`: On-the-fly GPU quantization of the BF16 dense projections at model load time (default `bf16`). `q8` quantizes all BF16 projections + `output.weight` to Q8_0 SoA (`-3.7 GiB`, ~lossless); `q4` uses a hybrid layout (large GDP/FFN/shared-expert matrices in Q4_0 SoA, sensitive MQA/latent/`ssm_alpha`/`ssm_beta`/`eh_proj`/`output.weight` in Q8_0 SoA, `-5.1 GiB`). Prefill (`N > 8`) dequantizes on the fly into a shared scratch buffer and runs auto-tuned `hipBLASLt` BF16 GEMM.
+- `--nemochonk-attention <baseline|topk|tiled|paired|all>`: Attention and Lightning Indexer kernel variant (default `baseline`; `all` enables multi-CU parallel radix Top-K, 4×4 query/key tiled scoring, and prefill MQA KV-sharing).
+
+### Experimental long-context attention
+
+The default `baseline` retains the original kernels. The probe accepts
+`--attention` and Gufo accepts `--nemochonk-attention` with the same values.
+
+| Value | Behavior |
+|---|---|
+| `topk` | Split exact FP32 radix selection across 4–40 workgroups per query starting at position 8192. Resolve equal keys by increasing index. |
+| `tiled` | Reuse four historical keys across one, two or four queries per wave for the 4 × 128 indexer. |
+| `paired` | Process pairs of query heads with shared 128-bit KV loads for sparse MQA. |
+| `all` | Enable parallel selection and tiled scoring. Share KV loads only for prefill batches above eight tokens. |
+
+Top-K stays at 2048. Selection order and floating-point reduction order
+can change outputs. Each experimental mode has a separate disk-cache identity.
+See the [91K comparison on gfx1151](docs/long-context-91k.md) for timings,
+output parity on the synthetic continuation and limits of the measurement.
+
+Build the probe with `BUILD_TESTING=ON`. From the Gufo checkout, set
+`MODEL` to the MXFP4 GGUF. The probe loads its own full model and KV state.
+Run it with sufficient free GPU memory and no competing inference workload.
+
+```bash
+cmake --build build/nemochonk --target nemochonk_eval_probe nemochonk_tests --parallel
+bin=build/nemochonk/extensions/build/nemochonk/build
+"$bin/nemochonk_kernels_test" || exit $?
+"$bin/nemochonk_eval_probe" "$MODEL" --quant q4 --profile-long \
+  --context 91155 --compare
+```
+
+With `--compare`, supply one context size. The probe prepares a shared
+prefix ending 512 tokens before the target, then clones its KV, recurrent
+and MTP state for each variant. The first pass records HIP events. Two
+more passes measure wall times in reverse and forward order. The greedy
+token IDs are logged for comparison. `--attention` chooses the prefix
+implementation (default `baseline`). The comparison measures the cost of
+continuing the same state. To test the effect of a variant over a complete
+history, run it separately with `--attention` and omit `--compare`.
+
+Omit `--context` to grow one synthetic history through 512, 8192, 32768,
+65536, 98304, 131072 and 262144 tokens. Each target measures the last 512
+prefill tokens, 10 single-token steps (both with MTP synchronization),
+five four-token verifications (excluding Keep), and five draft runs
+(up to three tokens, no confidence cutoff). `pos` is the actual starting
+position. HIP-event times sum the score, selection and attention kernels
+across layers and batches, averaged per run. Add `--wall-only` to omit event
+instrumentation and compare wall times.
+
+At the final target the probe also reports up to 16 untraced greedy MTP
+rounds including verification and Keep, using three drafts and a 0.50
+confidence cutoff. Compare `ms_per_round` alongside accepted/proposed counts.
+These synthetic timings exclude HTTP, disk cache and client overhead.
 
 ### One-shot CLI Prompt
 

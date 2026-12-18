@@ -11,9 +11,12 @@
 #include <vector>
 
 #include "kernels/rocm/nemochonk_kernels.h"
+#include "runtime/attention_options.hpp"
 #include "runtime/tokenizer.hpp"
 
 namespace gufo::models::nemochonk {
+
+enum class MtpPolicy { kClassic, kConservative };
 
 struct Config {
   std::uint32_t block_count{41};
@@ -253,6 +256,14 @@ struct SessionState {
   bool Reset(hipStream_t stream = nullptr);
 };
 
+// The probe records events on the engine stream without synchronizing
+// between dependent kernels. Serving leaves the observer unset.
+struct AttentionTrace {
+  enum class Mark { kStart, kScores, kTopK, kMqa };
+  virtual void Record(Mark mark, hipStream_t stream) = 0;
+  virtual ~AttentionTrace() = default;
+};
+
 struct ProfileBreakdown {
   double hc_norm_ms{0};
   double gdp_gemm_ms{0};
@@ -275,12 +286,15 @@ public:
 
   void SetProfileBreakdown(ProfileBreakdown* prof) noexcept { prof_ = prof; }
 
+  void SetAttentionTrace(AttentionTrace* trace) noexcept { trace_ = trace; }
+
   ~ForwardEngine();
   ForwardEngine(const ForwardEngine&) = delete;
   ForwardEngine& operator=(const ForwardEngine&) = delete;
 
   [[nodiscard]] static std::unique_ptr<ForwardEngine> Create(
-      const Model& model, std::uint32_t max_ctx, std::string* error);
+      const Model& model, std::uint32_t max_ctx, std::string* error,
+      AttentionOptions attention = {});
 
   // Runs trunk forward on `tokens` starting at `state->pos`.
   // If `record_gdp_steps` is true (requires tokens.size() <= kMaxVerifyTokens),
@@ -390,6 +404,9 @@ private:
   float* d_mtp_h_scratch_{nullptr};   // [2, d_model] ping-pong for MTP autoregressive draft
   kernels::ArgmaxScratch argmax_scratch_{};
   ProfileBreakdown* prof_{nullptr};
+  AttentionOptions attention_{};
+  kernels::RadixScratch* radix_{nullptr};
+  AttentionTrace* trace_{nullptr};
 };
 
 // High-level serving session (owns SessionState, borrows shared ForwardEngine).
@@ -422,7 +439,7 @@ public:
   // Embedded MTP (blk.40) speculative decoding:
   bool DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
                 std::vector<std::int32_t>* proposals, std::string* error,
-                float conf_floor = 0.0f);
+                float conf_floor = 0.0f, MtpPolicy policy = MtpPolicy::kClassic);
   bool VerifyTokens(std::span<const std::int32_t> tokens, std::string* error);
   bool Keep(std::uint32_t kept, std::string* error);
 

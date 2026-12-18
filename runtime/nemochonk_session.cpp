@@ -127,7 +127,7 @@ bool Session::Step(std::int32_t token, std::string* error) {
 
 bool Session::DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
                        std::vector<std::int32_t>* proposals, std::string* error,
-                       float conf_floor) {
+                       float conf_floor, MtpPolicy policy) {
   proposals->clear();
   if (!enable_mtp_ || max_drafts == 0 || state_->pos == 0) return true;
 
@@ -147,6 +147,7 @@ bool Session::DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
   std::int32_t cur_tok = anchor_token;
   const std::int32_t eos = model_.tokenizer().eos();
 
+  float prefix_prob = 1.0f;
   for (std::uint32_t s = 0; s < steps; ++s) {
     float* h_out = (s % 2 == 0) ? h_ping : h_pong;
     std::int32_t best_id = 0;
@@ -157,17 +158,17 @@ bool Session::DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
       state_->mtp_pos = saved_mtp_pos;
       return false;
     }
-    if (conf_floor > 0.0f && s > 0 && prob < conf_floor) {
-      break;
-    }
-
+    // Only a contiguous prefix can be accepted. In conservative mode,
+    // decide whether another GPU pass is worth paying for separately
+    // from whether this proposal is worth verifying.
+    const bool conservative = policy == MtpPolicy::kConservative;
+    prefix_prob = conservative ? prefix_prob * prob : prob;
+    if (s > 0 && prefix_prob < conf_floor) break;
     proposals->push_back(best_id);
     if (best_id == eos) break;
-    // If step 0 itself has very low confidence, stop after 1 proposal to avoid
-    // spending extra lm_head calls on low-probability multi-step continuations.
-    if (conf_floor > 0.0f && s == 0 && prob < conf_floor * 0.85f) {
+    if (conservative ? prefix_prob < 0.90f
+                     : (s == 0 && prob < conf_floor * 0.85f))
       break;
-    }
     cur_tok = best_id;
     h_in = h_out;
   }

@@ -1,10 +1,14 @@
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "chat_template.hpp"
+#include "runtime/attention_options.hpp"
 #include "runtime/tokenizer.hpp"
 #include "text_contract.hpp"
 #include "tool_calls.hpp"
@@ -126,6 +130,151 @@ void TestToolCallScanner() {
   CheckEq(calls[0].name, "search", "tc_partial_name");
 }
 
+void TestStructuredOutput() {
+  using Role = gufo::ext::ChatRole;
+  gufo::ext::ChatRequest req;
+  req.messages.emplace_back(Role::kSystem, "");
+  req.messages.front().framing_suffix = "Return JSON.";
+  req.messages.emplace_back(Role::kUser, "List cities.");
+  req.response_format_json =
+      R"({"type":"json_schema","json_schema":{"schema":{"type":"object"}}})";
+  const auto rendered = RenderChatPrompt(req);
+  CheckEq(rendered.prompt,
+          R"(<s>[SYSTEM_PROMPT]Return JSON.[/SYSTEM_PROMPT])"
+          R"([MODEL_SETTINGS]{"json_schema":{"type":"object"},"reasoning_effort":"high"}[/MODEL_SETTINGS])"
+          "[INST]List cities.[/INST]", "suffix_only");
+  req.messages.front().role = Role::kDeveloper;
+  req.messages.front().content = "Rules";
+  req.messages.front().framing_suffix = "\n\nReturn JSON.";
+  req.messages.back().framing_suffix = " In German.";
+  const auto with_content = RenderChatPrompt(req);
+  assert(with_content.prompt.starts_with(
+      "<s>[SYSTEM_PROMPT]Rules\n\nReturn JSON.[/SYSTEM_PROMPT]"));
+  assert(with_content.prompt.ends_with("[INST]List cities. In German.[/INST]"));
+}
+
+void TestToolSchemaAndArgumentReplay() {
+  gufo::ext::ChatRequest req;
+  auto& tool = req.tools.emplace_back();
+  tool.name = "lookup";
+  tool.parameters_json = R"({"type":"object"})";
+  tool.definition_json =
+      R"({"type":"function","function":{"name":"lookup","strict":true,"parameters":{"type":"object"}}})";
+  req.messages.emplace_back(gufo::ext::ChatRole::kUser, "Find it");
+  const auto rendered = RenderChatPrompt(req);
+  assert(rendered.prompt.starts_with(
+      R"(<s>[AVAILABLE_TOOLS][{"type":"function","function":{"name":"lookup","description":"","parameters":{"type":"object"}}}][/AVAILABLE_TOOLS])"));
+  assert(tool.definition_json.find("strict") != std::string::npos);
+
+  std::vector<gufo::ext::ScannedToolCall> calls;
+  const auto dialect = ToolDialect();
+  ScanNemoChonkToolCalls(
+      R"(<|tool_call|>lookup[ARGS]{"id":9007199254740993,"nested":{"s":"}"}})",
+      dialect.markers, &calls, nullptr, false);
+  assert(calls.size() == 1 && calls.front().valid);
+  auto& msg = req.messages.emplace_back(gufo::ext::ChatRole::kAssistant, "");
+  auto& call = msg.tool_calls.emplace_back();
+  call.name = "lookup";
+  for (const auto& arg : calls.front().arguments)
+    call.arguments.push_back({arg.name, arg.value, arg.is_string});
+  assert(RenderChatPrompt(req).prompt.ends_with(
+      R"([TOOL_CALLS]lookup[ARGS]{"id":9007199254740993,"nested":{"s":"}"}}</s>)"));
+}
+
+void TestCacheBoundaries() {
+  using Role = gufo::ext::ChatRole;
+  gufo::ext::ChatRequest req;
+  req.messages.emplace_back(Role::kUser, "First");
+  assert(RenderChatPrompt(req).cache_prefix_bytes == 0);
+  req.reasoning.enabled = false;
+  auto off = RenderChatPrompt(req);
+  CheckEq(off.prompt.substr(off.cache_prefix_bytes), "[THINK][/THINK]",
+          "generation_framing");
+  req.messages.emplace_back(Role::kAssistant, "Answer");
+  req.messages.emplace_back(Role::kUser, "Another");
+  const auto turn = RenderChatPrompt(req);
+  assert(turn.cache_prefix_bytes > turn.shared_prefix_bytes);
+  CheckEq(turn.prompt.substr(turn.cache_prefix_bytes),
+          "[INST]Another[/INST][THINK][/THINK]", "replaceable_question");
+  req.reasoning.enabled = true;
+  req.messages.back().images.emplace_back();
+  assert(RenderChatPrompt(req).cache_prefix_bytes == 0);
+  req.messages.back().images.clear();
+  req.messages.emplace_back(Role::kUser, "Grouped");
+  assert(RenderChatPrompt(req).cache_prefix_bytes == 0);
+}
+
+// Optional CPU-only integration test using the real tokenizer, no GPU weights.
+void TestGgufTokenizer(const char* path) {
+  gufo::core::GgufOpenOptions opts{};
+  opts.allow_unsized_tensors = true;
+  std::string error;
+  auto reader = gufo::core::GgufReader::OpenFile(path, &error, opts);
+  if (!reader) throw std::runtime_error(error);
+  auto tokenizer = Tokenizer::Load(*reader, &error);
+  if (!tokenizer) throw std::runtime_error(error);
+  using Role = gufo::ext::ChatRole;
+  gufo::ext::ChatRequest req;
+  req.messages.emplace_back(Role::kSystem, "Grüezi");
+  req.messages.front().framing_suffix = "\n\nMention [IMG].";
+  auto& tool = req.tools.emplace_back();
+  tool.name = "lookup";
+  tool.description = "Literal [TOOL_CALLS]";
+  req.messages.emplace_back(Role::kUser, "First");
+  auto& assistant = req.messages.emplace_back(Role::kAssistant, "");
+  auto& call = assistant.tool_calls.emplace_back();
+  call.name = tool.name;
+  call.id = "call_1";
+  auto& data = req.messages.emplace_back(Role::kTool, "Data [INST]");
+  data.tool_call_id = "call_1";
+  for (int i = 0; i < 10000; ++i)
+    data.content += " The quick brown fox jumps over the lazy dog.";
+
+  req.messages.emplace_back(Role::kUser, "Next");
+  const auto r = RenderChatPrompt(req);
+  gufo::ext::TextPreparedPrompt p;
+  AppendPromptSegment(r, *tokenizer, 0, r.prompt.size(), p);
+  const auto encode = [&](std::size_t end) {
+    return tokenizer->EncodeWithSpecials(
+        std::string_view(r.prompt).substr(0, end), r.literal_spans);
+  };
+  const auto full = encode(r.prompt.size());
+  assert(std::ranges::equal(p.tokens, full));
+  assert(p.shared_prefix_tokens == encode(r.shared_prefix_bytes).size());
+  assert(p.cache_prefix_tokens == encode(r.cache_prefix_bytes).size());
+  assert(p.cache_prefix_tokens > p.shared_prefix_tokens);
+  std::printf("Token counts: prompt=%zu shared=%zu stable=%zu\n",
+              p.tokens.size(), p.shared_prefix_tokens, p.cache_prefix_tokens);
+  assert(std::ranges::count(full, tokenizer->Find("[IMG]")) == 0);
+  // Only the assistant call is a control token, even with the same text
+  // in the tool description.
+  assert(std::ranges::count(full, tokenizer->Find("[TOOL_CALLS]")) == 1);
+  assert(std::ranges::count(full, tokenizer->Find("[INST]")) == 2);
+  req.messages.back().content = "Changed";
+  auto changed = RenderChatPrompt(req);
+  gufo::ext::TextPreparedPrompt next;
+  AppendPromptSegment(changed, *tokenizer, 0, changed.prompt.size(), next);
+  assert(next.cache_prefix_tokens == p.cache_prefix_tokens);
+  assert(std::equal(p.tokens.begin(), p.tokens.begin() + p.cache_prefix_tokens,
+                    next.tokens.begin()));
+
+  // Simulate the runner's expanded vision rows before the stable boundary.
+  req.messages[1].images.emplace_back().offset = 2;
+  const auto image = RenderChatPrompt(req);
+  gufo::ext::TextPreparedPrompt vision;
+  const auto at = image.images.front().prompt_offset;
+  AppendPromptSegment(image, *tokenizer, 0, at, vision);
+  vision.tokens.insert(vision.tokens.end(), 5, tokenizer->Find("[IMG]"));
+  vision.tokens.push_back(tokenizer->Find("[IMG_END]"));
+  AppendPromptSegment(image, *tokenizer, at + NemoChonkTokens::kImg.size(),
+                      image.prompt.size(), vision);
+  assert(vision.shared_prefix_tokens == p.shared_prefix_tokens);
+  const auto before = tokenizer->EncodeWithSpecials(
+      image.prompt.substr(0, image.cache_prefix_bytes), image.literal_spans);
+  assert(vision.cache_prefix_tokens == before.size() + 5);
+  std::puts("PASS: NemoChonk GGUF token and checkpoint parity");
+}
+
 void TestTekkenNum3() {
   CheckVecEq(SplitTekkenNum3("1234567"), {"1", "234", "567"}, "num3_7digits");
   CheckVecEq(SplitTekkenNum3("12345"), {"12", "345"}, "num3_5digits");
@@ -141,10 +290,23 @@ void TestTekkenNum3() {
 }  // namespace
 
 int main() {
+  const auto baseline = ParseAttention("baseline").value();
+  assert(!baseline.parallel_topk && !baseline.tiled_scores && !baseline.paired_mqa);
+  const auto all = ParseAttention("all").value();
+  assert(all.parallel_topk && all.tiled_scores && all.paired_mqa);
+  assert(ParseAttention("topk")->parallel_topk);
+  assert(ParseAttention("tiled")->tiled_scores);
+  assert(ParseAttention("paired")->paired_mqa);
+  assert(!ParseAttention("typo"));
   TestBasicChat();
   TestReasoningOffAndEffort();
   TestToolsAndMultiTurn();
   TestToolCallScanner();
+  TestStructuredOutput();
+  TestToolSchemaAndArgumentReplay();
+  TestCacheBoundaries();
+  if (const auto* path = std::getenv("NEMOCHONK_TEST_GGUF"))
+    TestGgufTokenizer(path);
   TestTekkenNum3();
   std::printf("PASS: nemochonk_chat_template_test\n");
   return 0;

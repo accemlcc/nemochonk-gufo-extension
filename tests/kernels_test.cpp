@@ -336,6 +336,85 @@ void TestGdp(std::mt19937& rng) {
     CHECK_HIP(hipFree(p));
 }
 
+void TestQueryKeyTiles(std::mt19937& rng) {
+  constexpr int stride = 91155;
+  constexpr int n = 32;
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+  std::vector<float> keys(stride * 128), q(n * 512), weights(n * 4);
+  for (auto& x : keys) x = dist(rng);
+  for (auto& x : q) x = dist(rng);
+  for (auto& x : weights) x = dist(rng);
+  auto* k32 = ToDev(keys);
+  auto* k16 = DevAlloc<std::uint16_t>(keys.size());
+  auto* queries = ToDev(q);
+  auto* w = ToDev(weights);
+  auto* scores = DevAlloc<float>(n * stride);
+  assert(LaunchIdxCacheAppendFp16(k32, k16, 0, stride, 128, nullptr));
+  for (int batch : {1, 2, 3, 4, 7, 8, n}) {
+    const auto evaluate = [&](bool tiled) {
+      CHECK_HIP(hipMemset(scores, 0xff, batch * stride * sizeof(float)));
+      assert(LaunchIndexerScores(queries, w, k16, scores, stride - batch, batch,
+                                 4, 128, stride, nullptr, tiled));
+      return FromDev(scores, batch * stride);
+    };
+    const auto ref = evaluate(false);
+    assert(ref == evaluate(true));
+  }
+  std::puts("  Query/key tiles: exact score parity at 91155 keys");
+  CHECK_HIP(hipFree(k32));
+  CHECK_HIP(hipFree(k16));
+  CHECK_HIP(hipFree(queries));
+  CHECK_HIP(hipFree(w));
+  CHECK_HIP(hipFree(scores));
+}
+
+// Production K, non-aligned row lengths, partial waves, all-equal scores and
+// multiple rows sharing reusable scratch. Future positions must never win.
+void TestParallelRadix(std::mt19937& rng) {
+  constexpr int k = 2048;
+  for (const auto& [n, pos] : {std::pair{1, 262143}, std::pair{4, 91151},
+                               std::pair{32, 8192}}) {
+    const int stride = pos + n;
+    std::vector<float> scores(n * stride, 1e6f);
+    std::uniform_real_distribution<float> dist(-2.f, 2.f);
+    for (int t = 0; t < n; ++t) {
+      for (int j = 0; j <= pos + t; ++j) {
+        auto& value = scores[t * stride + j];
+        if (t == 1) value = -1.f;
+        else if (t == 2) value = j % 127 == 0 ? 1.f : 0.f;
+        else value = dist(rng);
+      }
+    }
+    auto* input = ToDev(scores);
+    auto* scratch = DevAlloc<RadixScratch>(n);
+    auto* output = DevAlloc<std::int32_t>(n * k);
+    CHECK_HIP(hipMemset(scratch, 0xa5, n * sizeof(RadixScratch)));
+    assert(LaunchIndexerSelect(input, output, pos, n, k, stride, nullptr, scratch));
+    const auto result = FromDev(output, n * k);
+    CHECK_HIP(hipMemset(output, 0xff, n * k * sizeof(int)));
+    assert(LaunchIndexerSelect(input, output, pos, n, k, stride, nullptr, scratch));
+    assert(result == FromDev(output, n * k));
+    for (int t = 0; t < n; ++t) {
+      const auto* row = scores.data() + t * stride;
+      std::vector<int> ref(pos + t + 1);
+      std::iota(ref.begin(), ref.end(), 0);
+      std::partial_sort(ref.begin(), ref.begin() + k, ref.end(), [&](int a, int b) {
+        return row[a] == row[b] ? a < b : row[a] > row[b];
+      });
+      ref.resize(k);
+      std::sort(ref.begin(), ref.end());
+      auto start = result.begin() + t * k;
+      std::vector<int> got(start, start + k);
+      std::sort(got.begin(), got.end());
+      assert(got == ref);
+    }
+    CHECK_HIP(hipFree(input));
+    CHECK_HIP(hipFree(scratch));
+    CHECK_HIP(hipFree(output));
+    std::printf("  Parallel Radix Top-%d: PASS n=%d stride=%d\n", k, n, stride);
+  }
+}
+
 void TestIndexerAndMqa(std::mt19937& rng) {
   std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
   const int max_kv = 2500, n_tok = 3, pos0 = max_kv - n_tok;
@@ -369,6 +448,14 @@ void TestIndexerAndMqa(std::mt19937& rng) {
 
   const auto got_topk = FromDev(d_topk, n_tok * top_k);
   const auto got_scores = FromDev(d_scores, n_tok * max_kv);
+
+  for (int batch : {1, 2, n_tok}) {
+    CHECK_HIP(hipMemset(d_scores, 0xff, n_tok * max_kv * sizeof(float)));
+    assert(LaunchIndexerScores(d_qidx, d_widx, d_kidx_h, d_scores, pos0,
+                               batch, idx_h, idx_d, max_kv, nullptr, true));
+    const auto tiled = FromDev(d_scores, batch * max_kv);
+    assert(std::equal(tiled.begin(), tiled.end(), got_scores.begin()));
+  }
 
   // Verify Top-K set matches CPU scores for every token!
   for (int t = 0; t < n_tok; ++t) {
@@ -450,6 +537,13 @@ void TestIndexerAndMqa(std::mt19937& rng) {
     }
   }
   AssertErr("MQA Sparse Attention", MaxAbsErr(got_sparse, ref_sparse), 1e-5f);
+
+  CHECK_HIP(hipMemset(d_o, 0xff, got_sparse.size() * sizeof(float)));
+  assert(LaunchMqaAttention(d_q, d_kc, d_vc, d_topk, d_o, pos0, n_tok, n_heads,
+                            head_dim, top_k, scale, nullptr, true));
+  const auto paired = FromDev(d_o, got_sparse.size());
+  for (float x : paired) assert(std::isfinite(x));
+  AssertErr("Paired sparse MQA", MaxAbsErr(paired, ref_sparse), 1e-5f);
 
   // Dense test (small prefix: pos0=0, n_tok=3):
   assert(LaunchMqaAttention(d_q, d_kc, d_vc, nullptr, d_o, 0, n_tok, n_heads,
@@ -840,6 +934,8 @@ int main() {
   TestDenseQuantLinear(blas, rng);
   TestGdp(rng);
   TestIndexerAndMqa(rng);
+  TestParallelRadix(rng);
+  TestQueryKeyTiles(rng);
   TestMxfp4Moe(rng);
 
   hipblasDestroy(blas);

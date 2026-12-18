@@ -69,7 +69,7 @@ bool PopulateArgumentsFromJson(std::string_view json_text,
       if (v.is_string()) {
         call->arguments.push_back({k, v.str(), true});
       } else {
-        call->arguments.push_back({k, v.dump(), false});
+        call->arguments.push_back({k, v.dump(json::Value::Numbers::kAsParsed), false});
       }
     }
     return true;

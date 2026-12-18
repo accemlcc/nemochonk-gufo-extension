@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,8 @@
 #include <vector>
 
 #include "chat_template.hpp"
+#include "long_profile.hpp"
+#include "mtp_replay.hpp"
 #include "runtime/nemochonk_runtime.hpp"
 
 using namespace gufo::models::nemochonk;
@@ -16,7 +19,9 @@ int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(
         stderr,
-        "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--bench|--profile|prompt] [max_new_tokens=64]\n",
+        "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--bench|--profile|prompt] [max_new_tokens=64]\n"
+        "  --profile-long [--context 512..262144] [--attention baseline|topk|tiled|paired|all] [--wall-only] [--compare]\n"
+        "  --mtp-replay PROMPT_TOKENS [--attention MODE] < transcript.i32\n",
         argv[0]);
     return 2;
   }
@@ -25,6 +30,13 @@ int main(int argc, char** argv) {
   const char* quant_name = "bf16";
   bool bench_mode = false;
   bool profile_mode = false;
+  bool profile_long = false;
+  probe::Replay replay;
+  std::string replay_prompt;
+  bool wall_only = false;
+  bool compare = false;
+  std::string variant;
+  std::vector<int> targets;
   std::vector<std::string> pos_args;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -44,6 +56,29 @@ int main(int argc, char** argv) {
                      q.c_str());
         return 2;
       }
+    } else if (a == "--mtp-replay") {
+      if (++i == argc || !*argv[i] || !replay_prompt.empty()) return 2;
+      replay_prompt = argv[i];
+    } else if (a == "--profile-long") {
+      profile_long = true;
+    } else if (a == "--compare") {
+      compare = true;
+    } else if (a == "--wall-only") {
+      wall_only = true;
+    } else if (a == "--context") {
+      if (++i == argc || !targets.empty()) return 2;
+      const std::string value = argv[i];
+      int context = 0;
+      const auto end = value.data() + value.size();
+      auto [ptr, ec] = std::from_chars(value.data(), end, context);
+      if (ptr != end || ec != std::errc{} || context < 512 || context > 262144) {
+        std::fprintf(stderr, "Expected --context 512..262144\n");
+        return 2;
+      }
+      targets.push_back(context);
+    } else if (a == "--attention") {
+      if (++i == argc || !*argv[i]) return 2;
+      variant = argv[i];
     } else if (a == "--bench") {
       bench_mode = true;
     } else if (a == "--profile") {
@@ -52,6 +87,30 @@ int main(int argc, char** argv) {
       pos_args.push_back(a);
     }
   }
+  if (!replay_prompt.empty()) {
+    if (bench_mode || profile_mode || profile_long || compare || wall_only ||
+        !targets.empty() || !pos_args.empty() || !replay.Read(replay_prompt)) {
+      std::fprintf(stderr, "Expected --mtp-replay PROMPT_TOKENS < transcript.i32\n");
+      return 2;
+    }
+  } else if ((profile_long && (bench_mode || profile_mode || !pos_args.empty())) ||
+      (!profile_long && (wall_only || !targets.empty() || !variant.empty()))) {
+    std::fprintf(stderr, "Use --profile-long alone with its profiling options\n");
+    return 2;
+  }
+  if (compare && (!profile_long || targets.size() != 1)) {
+    std::fprintf(stderr, "--compare requires --profile-long and one --context\n");
+    return 2;
+  }
+  if (variant.empty()) variant = "baseline";
+  const auto attention = ParseAttention(variant);
+  if (!attention) {
+    std::fprintf(stderr, "Unknown --attention variant: %s\n", variant.c_str());
+    return 2;
+  }
+  if (targets.empty()) targets = {512, 8192, 32768, 65536, 98304, 131072, 262144};
+  const int capacity = replay.prompt ? static_cast<int>(replay.ids.size())
+                                     : (profile_long ? targets.back() + 128 : 4096);
   std::string user_prompt =
       "Write a complete, well-commented C++20 implementation of an LRU cache using std::list and std::unordered_map with get, put, and erase methods.";
   int max_new = bench_mode ? 128 : 64;
@@ -79,10 +138,22 @@ int main(int argc, char** argv) {
       model->has_mtp() ? 1 : 0);
 
   auto engine = std::shared_ptr<ForwardEngine>(
-      ForwardEngine::Create(*model, 4096, &err));
+      ForwardEngine::Create(*model, capacity, &err, *attention));
   if (!engine) {
     std::fprintf(stderr, "ForwardEngine::Create failed: %s\n", err.c_str());
     return 1;
+  }
+
+  if (profile_long || replay.prompt) {
+    try {
+      if (replay.prompt) return replay.Run(*model, engine);
+      if (compare)
+        return probe::CompareLong(*model, engine, targets.front(), variant, !wall_only);
+      return probe::ProfileLong(*model, engine, targets, variant.c_str(), !wall_only);
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "Profile failed: %s\n", ex.what());
+      return 1;
+    }
   }
 
   auto argmax = [](std::span<const float> v) -> std::int32_t {
@@ -161,7 +232,8 @@ int main(int argc, char** argv) {
     req.messages.emplace_back(gufo::ext::ChatRole::kUser, user_prompt);
     req.reasoning.enabled = false;
     const auto rendered = RenderChatPrompt(req);
-    const auto prompt_toks = model->tokenizer().EncodeWithSpecials(rendered.prompt);
+    const auto prompt_toks = model->tokenizer().EncodeWithSpecials(
+        rendered.prompt, rendered.literal_spans);
     const auto eos = model->tokenizer().eos();
 
     auto sess = Session::Create(*model, engine, 4096, true, &err);
@@ -350,7 +422,8 @@ int main(int argc, char** argv) {
   req.messages.emplace_back(gufo::ext::ChatRole::kUser, user_prompt);
   req.reasoning.enabled = false;
   const auto rendered = RenderChatPrompt(req);
-  auto tokens = model->tokenizer().EncodeWithSpecials(rendered.prompt);
+  auto tokens = model->tokenizer().EncodeWithSpecials(
+      rendered.prompt, rendered.literal_spans);
   std::printf("Prompt (%zu tokens): %s\n", tokens.size(),
               rendered.prompt.c_str());
 

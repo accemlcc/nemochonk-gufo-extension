@@ -48,6 +48,8 @@ struct RenderedChatPrompt {
   /// Byte offset up to the end of the leading system/tools/settings prefix
   /// (shared across conversations with the same preamble).
   std::size_t shared_prefix_bytes{0};
+  /// Stable history before a replaceable turn or generation-only suffix.
+  std::size_t cache_prefix_bytes{0};
   /// Literal text spans (user/system/assistant/tool payload bytes) that must
   /// not be matched as special control tokens during tokenization.
   std::vector<ContentSpan> literal_spans;
@@ -58,5 +60,10 @@ struct RenderedChatPrompt {
 [[nodiscard]] RenderedChatPrompt RenderChatPrompt(
     const ext::ChatRequest& request,
     std::string_view default_reasoning_effort = "high");
+
+/// Append the text between image placeholders, recording cache boundaries.
+void AppendPromptSegment(const RenderedChatPrompt& rendered,
+                         const Tokenizer& tokenizer, std::size_t begin,
+                         std::size_t end, ext::TextPreparedPrompt& prepared);
 
 }  // namespace gufo::models::nemochonk

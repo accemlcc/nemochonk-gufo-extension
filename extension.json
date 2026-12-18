@@ -49,6 +49,20 @@
       "help": "Most tokens embedded MTP (blk.40) drafts per step, 1 to 7 (default 3)"
     },
     {
+      "name": "--mtp-policy",
+      "type": "string",
+      "commands": [
+        "serve",
+        "prompt",
+        "chat",
+        "bench"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "Embedded MTP draft stopping policy: classic (default) or conservative"
+    },
+    {
       "name": "--reasoning-effort",
       "type": "string",
       "commands": [
@@ -74,6 +88,20 @@
         "nemochonk"
       ],
       "help": "On-the-fly GPU quantization for BF16 dense projections: bf16, q8, or q4 (default bf16)"
+    },
+    {
+      "name": "--nemochonk-attention",
+      "type": "string",
+      "commands": [
+        "serve",
+        "prompt",
+        "chat",
+        "bench"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "Attention implementation: baseline (default), or experimental topk, tiled, paired, all"
     }
   ],
   "targets": {
