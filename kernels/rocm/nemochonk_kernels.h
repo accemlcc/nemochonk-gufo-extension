@@ -99,7 +99,7 @@ bool LaunchRepackMxfp4AoSToSoA(const std::uint8_t* d_aos_src,
 
 // BF16 weight matrix W [out_dim, in_dim] (row-major) * x [n_tokens, in_dim] -> y [n_tokens, out_dim].
 // For n_tokens <= 8 uses coalesced Wave32 GEMV; for n_tokens > 8 uses RDNA 3.5 WMMA / hipBLAS GEMM.
-// If relu_clamp > 0.0f and n_tokens <= 5, fuses ClampedReluSqr into the GEMV epilogue!
+// If relu_clamp > 0.0f and n_tokens <= 7, fuses ClampedReluSqr into the GEMV epilogue!
 bool LaunchBf16Linear(void* hipblas_handle, const std::uint16_t* w_bf16,
                       const float* x, float* y, std::uint16_t* x_bf16_scratch,
                       int n_tokens, int in_dim, int out_dim, bool add_to_y,
@@ -114,7 +114,7 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
                        int out_dim, bool add_to_y, hipStream_t stream,
                        float relu_clamp = 0.0f);
 
-// Fused multi-output BF16 GEMV for small-batch decode/verify (n_tokens <= 5):
+// Fused multi-output BF16 GEMV for small-batch decode/verify (n_tokens <= 7):
 // reads x [n_tokens, in_dim] ONCE across up to 6 weight matrices in one launch!
 struct MultiBf16Proj {
   static constexpr int kMaxOutputs = 6;
@@ -175,6 +175,24 @@ bool LaunchHcReadRmsNormPair(const float* streams, const float* hc_w_a,
 bool LaunchHcWrite(float* streams, const float* mix_3x3, const float* hc_w,
                    const float* update, int n_tokens, int d,
                    hipStream_t stream);
+
+// Fused HcWrite + HcReadRmsNorm: updates 3 streams in-place and immediately
+// reads/normalizes the updated streams from registers without a DRAM round-trip.
+bool LaunchHcWriteReadRmsNorm(float* streams, const float* mix_3x3,
+                              const float* hc_write_w, const float* update,
+                              const float* hc_read_w, const float* norm_w,
+                              float* out, int n_tokens, int d, float eps,
+                              hipStream_t stream);
+
+// Fused HcWrite + HcReadRmsNormPair for MoE layer boundaries.
+bool LaunchHcWriteReadRmsNormPair(float* streams, const float* mix_3x3,
+                                  const float* hc_write_w, const float* update,
+                                  const float* hc_read_w_a,
+                                  const float* norm_w_a, float* out_a,
+                                  const float* hc_read_w_b,
+                                  const float* norm_w_b, float* out_b,
+                                  int n_tokens, int d, float eps,
+                                  hipStream_t stream);
 
 // Standard RMSNorm: out[t, d] = x[t, d] * rsqrt(mean(x^2) + eps) * w[d].
 bool LaunchRmsNorm(const float* x, const float* w, float* out, int n_tokens,

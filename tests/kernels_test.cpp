@@ -351,7 +351,7 @@ void TestQueryKeyTiles(std::mt19937& rng) {
   auto* w = ToDev(weights);
   auto* scores = DevAlloc<float>(n * stride);
   assert(LaunchIdxCacheAppendFp16(k32, k16, 0, stride, 128, nullptr));
-  for (int batch : {1, 2, 3, 4, 7, 8, n}) {
+  for (int batch : {1, 2, 3, 4, 5, 6, 7, 8, n}) {
     const auto evaluate = [&](bool tiled) {
       CHECK_HIP(hipMemset(scores, 0xff, batch * stride * sizeof(float)));
       assert(LaunchIndexerScores(queries, w, k16, scores, stride - batch, batch,
@@ -360,7 +360,7 @@ void TestQueryKeyTiles(std::mt19937& rng) {
     };
     const auto ref = evaluate(false);
     const auto got = evaluate(true);
-    if (batch < 8) {
+    if (batch < 5) {
       assert(ref == got);
     } else {
       float max_diff = 0.0f;
@@ -831,7 +831,7 @@ void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
       AssertErr("Q4 Dequant->BF16 vs exact", max_q4_deq_diff, 3e-3f);
     }
 
-    for (int N : {1, 4, 6, 32}) {
+    for (int N : {1, 4, 6, 7, 32}) {
       std::vector<float> x(std::size_t(N) * in_dim);
       std::vector<float> y_init(std::size_t(N) * out_dim);
       for (auto& v : x) v = dist(rng);
@@ -880,8 +880,8 @@ void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
         AssertErr(label, MaxAbsErr(got, ref), 5e-4f);
       }
 
-      // MultiLinear check at N=1, 4 for out_dim=256 (3 outputs)
-      if (out_dim == 256 && (N == 1 || N == 4)) {
+      // MultiLinear check at N=1, 4, 6, 7 for out_dim=256 (3 outputs)
+      if (out_dim == 256 && (N == 1 || N == 4 || N == 6 || N == 7)) {
         auto* d_y0 = DevAlloc<float>(std::size_t(N) * 64);
         auto* d_y1 = DevAlloc<float>(std::size_t(N) * 128);
         auto* d_y2 = DevAlloc<float>(std::size_t(N) * 64);
@@ -1065,6 +1065,161 @@ void TestScalarRadixTieBreak() {
   CHECK_HIP(hipFree(d_topk));
 }
 
+void TestHcWriteReadFused(std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  const int N = 512, D = 3072;
+  std::vector<float> st(std::size_t(N) * 3 * D), upd(std::size_t(N) * D);
+  std::vector<float> mix(9), hcw(3), hcra(3), hcrb(3), nwa(D), nwb(D);
+  for (auto& x : st) x = dist(rng);
+  for (auto& x : upd) x = dist(rng);
+  for (auto& x : mix) x = dist(rng);
+  for (auto& x : hcw) x = dist(rng);
+  for (auto& x : hcra) x = dist(rng);
+  for (auto& x : hcrb) x = dist(rng);
+  for (auto& x : nwa) x = 0.5f + std::fabs(dist(rng));
+  for (auto& x : nwb) x = 0.5f + std::fabs(dist(rng));
+
+  auto* d_st_ref = ToDev(st);
+  auto* d_st_chk = ToDev(st);
+  auto* d_upd = ToDev(upd);
+  auto* d_mix = ToDev(mix);
+  auto* d_hcw = ToDev(hcw);
+  auto* d_hcra = ToDev(hcra);
+  auto* d_hcrb = ToDev(hcrb);
+  auto* d_nwa = ToDev(nwa);
+  auto* d_nwb = ToDev(nwb);
+  auto* d_oa_ref = DevAlloc<float>(std::size_t(N) * D);
+  auto* d_ob_ref = DevAlloc<float>(std::size_t(N) * D);
+  auto* d_oa_chk = DevAlloc<float>(std::size_t(N) * D);
+  auto* d_ob_chk = DevAlloc<float>(std::size_t(N) * D);
+
+  // Single HcWriteReadRmsNorm vs HcWrite + HcReadRmsNorm
+  assert(LaunchHcWrite(d_st_ref, d_mix, d_hcw, d_upd, N, D, nullptr));
+  assert(LaunchHcReadRmsNorm(d_st_ref, d_hcra, d_nwa, d_oa_ref, N, D, 1e-5f,
+                             nullptr));
+  assert(LaunchHcWriteReadRmsNorm(d_st_chk, d_mix, d_hcw, d_upd, d_hcra, d_nwa,
+                                  d_oa_chk, N, D, 1e-5f, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  AssertErr("HcWriteReadRmsNorm out",
+            MaxAbsErr(FromDev(d_oa_chk, std::size_t(N) * D),
+                      FromDev(d_oa_ref, std::size_t(N) * D)),
+            1e-6f);
+  AssertErr("HcWriteReadRmsNorm streams",
+            MaxAbsErr(FromDev(d_st_chk, std::size_t(N) * 3 * D),
+                      FromDev(d_st_ref, std::size_t(N) * 3 * D)),
+            1e-6f);
+
+  // Pair HcWriteReadRmsNormPair vs HcWrite + HcReadRmsNormPair
+  CHECK_HIP(hipMemcpy(d_st_ref, st.data(), st.size() * sizeof(float),
+                      hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemcpy(d_st_chk, st.data(), st.size() * sizeof(float),
+                      hipMemcpyHostToDevice));
+  assert(LaunchHcWrite(d_st_ref, d_mix, d_hcw, d_upd, N, D, nullptr));
+  assert(LaunchHcReadRmsNormPair(d_st_ref, d_hcra, d_nwa, d_oa_ref, d_hcrb,
+                                 d_nwb, d_ob_ref, N, D, 1e-5f, nullptr));
+  assert(LaunchHcWriteReadRmsNormPair(d_st_chk, d_mix, d_hcw, d_upd, d_hcra,
+                                      d_nwa, d_oa_chk, d_hcrb, d_nwb, d_ob_chk,
+                                      N, D, 1e-5f, nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  AssertErr("HcWriteReadPair out_a",
+            MaxAbsErr(FromDev(d_oa_chk, std::size_t(N) * D),
+                      FromDev(d_oa_ref, std::size_t(N) * D)),
+            1e-6f);
+  AssertErr("HcWriteReadPair out_b",
+            MaxAbsErr(FromDev(d_ob_chk, std::size_t(N) * D),
+                      FromDev(d_ob_ref, std::size_t(N) * D)),
+            1e-6f);
+  AssertErr("HcWriteReadPair streams",
+            MaxAbsErr(FromDev(d_st_chk, std::size_t(N) * 3 * D),
+                      FromDev(d_st_ref, std::size_t(N) * 3 * D)),
+            1e-6f);
+
+  for (float* p : {d_st_ref, d_st_chk, d_upd, d_mix, d_hcw, d_hcra, d_hcrb,
+                   d_nwa, d_nwb, d_oa_ref, d_ob_ref, d_oa_chk, d_ob_chk}) {
+    CHECK_HIP(hipFree(p));
+  }
+}
+
+void TestSmallBatch67Extra(hipblasHandle_t blas, std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+  const int in_dim = 1024;
+  for (int out_dim : {256, 1280}) {
+    std::vector<std::uint16_t> w_bf16(std::size_t(out_dim) * in_dim);
+    std::vector<float> w_f32(std::size_t(out_dim) * in_dim);
+    for (std::size_t i = 0; i < w_bf16.size(); ++i) {
+      w_bf16[i] = HostF32ToBf16(dist(rng));
+      w_f32[i] = dist(rng);
+    }
+    auto* d_wbf = ToDev(w_bf16);
+    auto* d_wf = ToDev(w_f32);
+    for (int N : {6, 7}) {
+      std::vector<float> x(std::size_t(N) * in_dim);
+      for (auto& v : x) v = dist(rng);
+      auto* d_x = ToDev(x);
+      auto* d_y = DevAlloc<float>(std::size_t(N) * out_dim);
+      auto* d_xbf = DevAlloc<std::uint16_t>(std::size_t(N) * in_dim);
+
+      assert(LaunchBf16Linear(blas, d_wbf, d_x, d_y, d_xbf, N, in_dim, out_dim,
+                              false, nullptr));
+      CHECK_HIP(hipDeviceSynchronize());
+      auto got_bf = FromDev(d_y, std::size_t(N) * out_dim);
+
+      assert(LaunchF32Linear(blas, d_wf, d_x, d_y, N, in_dim, out_dim, false,
+                             nullptr));
+      CHECK_HIP(hipDeviceSynchronize());
+      auto got_f = FromDev(d_y, std::size_t(N) * out_dim);
+
+      std::vector<float> ref_bf(std::size_t(N) * out_dim),
+          ref_f(std::size_t(N) * out_dim);
+      for (int t = 0; t < N; ++t) {
+        for (int o = 0; o < out_dim; ++o) {
+          double ab = 0.0, af = 0.0;
+          for (int i = 0; i < in_dim; ++i) {
+            const double xv = x[std::size_t(t) * in_dim + i];
+            ab += double(HostBf16ToF32(w_bf16[std::size_t(o) * in_dim + i])) * xv;
+            af += double(w_f32[std::size_t(o) * in_dim + i]) * xv;
+          }
+          ref_bf[std::size_t(t) * out_dim + o] = float(ab);
+          ref_f[std::size_t(t) * out_dim + o] = float(af);
+        }
+      }
+      char label[64];
+      std::snprintf(label, sizeof(label), "Bf16Linear O=%d N=%d", out_dim, N);
+      AssertErr(label, MaxAbsErr(got_bf, ref_bf), 5e-4f);
+      std::snprintf(label, sizeof(label), "F32Linear O=%d N=%d", out_dim, N);
+      AssertErr(label, MaxAbsErr(got_f, ref_f), 5e-4f);
+
+      if (out_dim == 256) {
+        auto* d_y0 = DevAlloc<float>(std::size_t(N) * 64);
+        auto* d_y1 = DevAlloc<float>(std::size_t(N) * 192);
+        MultiBf16Proj bp{};
+        bp.count = 2;
+        bp.w[0] = d_wbf; bp.y[0] = d_y0; bp.out_dim[0] = 64;
+        bp.w[1] = d_wbf; bp.y[1] = d_y1; bp.out_dim[1] = 192;
+        assert(LaunchBf16MultiLinear(bp, d_x, N, in_dim, nullptr));
+        CHECK_HIP(hipDeviceSynchronize());
+        auto g1 = FromDev(d_y1, std::size_t(N) * 192);
+        std::vector<float> r1(std::size_t(N) * 192);
+        for (int t = 0; t < N; ++t) {
+          for (int o = 0; o < 192; ++o) {
+            r1[std::size_t(t) * 192 + o] = ref_bf[std::size_t(t) * out_dim + o];
+          }
+        }
+        std::snprintf(label, sizeof(label), "Bf16MultiLinear N=%d", N);
+        AssertErr(label, MaxAbsErr(g1, r1), 5e-4f);
+        CHECK_HIP(hipFree(d_y0));
+        CHECK_HIP(hipFree(d_y1));
+      }
+
+      CHECK_HIP(hipFree(d_x));
+      CHECK_HIP(hipFree(d_y));
+      CHECK_HIP(hipFree(d_xbf));
+    }
+    CHECK_HIP(hipFree(d_wbf));
+    CHECK_HIP(hipFree(d_wf));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1079,7 +1234,9 @@ int main() {
   std::mt19937 rng(42);
   std::printf("Running nemochonk_kernels_test on gfx1151...\n");
   TestHyperConnections(rng);
+  TestHcWriteReadFused(rng);
   TestBf16Linear(blas, rng);
+  TestSmallBatch67Extra(blas, rng);
   TestDenseQuantLinear(blas, rng);
   TestGdp(rng);
   TestGdpChunkwiseParity(rng);

@@ -337,7 +337,7 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
 
   // MTP synchronization only needs the cache rows for future drafts.
   const bool cache_only = d_out == nullptr;
-  if (n_tokens <= 5) {
+  if (n_tokens <= 7) {
     kernels::MultiDenseProj mp{};
     mp.count = cache_only ? 3 : 4;
     mp.w[0] = L.wk;     mp.y[0] = d_k_;     mp.out_dim[0] = kv_dim;
@@ -502,7 +502,7 @@ bool ForwardEngine::RunMoeBlock(const LayerWeights& L, const float* d_x_norm,
   // 4. Shared expert on d_x_norm accumulated into d_out (add_to_y=true, fused ClampedReluSqr for N<=5!)
   {
     ScopedGpuTimer tm(prof_ ? &prof_->moe_router_shared_ms : nullptr, stream_);
-    const bool fuse_act = (n_tokens <= 5);
+    const bool fuse_act = (n_tokens <= 7);
     if (!kernels::LaunchRmsNorm(d_moe_lat_out_, L.ffn_routed_norm, d_moe_lat_out_,
                                 n_tokens, Ldim, cfg.rms_eps, stream_) ||
         !kernels::LaunchDenseLinear(hipblas_, L.ffn_latent_up, d_moe_lat_out_,
@@ -582,35 +582,77 @@ bool ForwardEngine::RunChunk(SessionState* state,
       static_cast<int>(cfg.ssm_householder_count * cfg.ssm_d_inner);
   const int gdp_inner = static_cast<int>(cfg.ssm_d_inner);
 
-  for (std::uint32_t il = 0; il < cfg.n_layer; ++il) {
-    const auto& L = model_.layer(il);
-
-    // Pre-mixer reads from 3-stream hyper-connection state.
-    {
-      ScopedGpuTimer tm(prof_ ? &prof_->hc_norm_ms : nullptr, stream_);
-      if (L.is_moe) {
-        if (!kernels::LaunchHcReadRmsNormPair(
-                d_streams_, L.hc_attn_read, L.attn_norm, d_cur_, L.hc_moe_read,
-                L.ffn_pre_exp_norm, d_shortcut_, N, D, cfg.rms_eps, stream_)) {
-          if (error) *error = "nemochonk: hc_attn+moe_read failed";
+  auto write_and_prep_next = [&](const float* mix, const float* write_w,
+                                 std::uint32_t next_il) -> bool {
+    ScopedGpuTimer tm(prof_ ? &prof_->hc_norm_ms : nullptr, stream_);
+    if (next_il < cfg.n_layer) {
+      const auto& next = model_.layer(next_il);
+      if (next.is_moe) {
+        if (!kernels::LaunchHcWriteReadRmsNormPair(
+                d_streams_, mix, write_w, d_upd_, next.hc_attn_read,
+                next.attn_norm, d_cur_, next.hc_moe_read,
+                next.ffn_pre_exp_norm, d_shortcut_, N, D, cfg.rms_eps,
+                stream_)) {
+          if (error) *error = "nemochonk: hc_write+read_pair failed";
           return false;
         }
       } else {
-        if (!kernels::LaunchHcReadRmsNorm(d_streams_, L.hc_attn_read,
-                                          L.attn_norm, d_cur_, N, D,
-                                          cfg.rms_eps, stream_)) {
-          if (error) *error = "nemochonk: hc_attn_read failed";
+        if (!kernels::LaunchHcWriteReadRmsNorm(
+                d_streams_, mix, write_w, d_upd_, next.hc_attn_read,
+                next.attn_norm, d_cur_, N, D, cfg.rms_eps, stream_)) {
+          if (error) *error = "nemochonk: hc_write+read failed";
           return false;
         }
       }
+      return true;
     }
+    if (!kernels::LaunchHcWriteReadRmsNorm(
+            d_streams_, mix, write_w, d_upd_, model_.hc_head_read(),
+            model_.output_norm(), d_cur_, N, D, cfg.rms_eps, stream_)) {
+      if (error) *error = "nemochonk: hc_write+head_read failed";
+      return false;
+    }
+    return true;
+  };
+
+  // Pre-mixer read for layer 0 (or final head read when n_layer == 0).
+  {
+    ScopedGpuTimer tm(prof_ ? &prof_->hc_norm_ms : nullptr, stream_);
+    if (cfg.n_layer == 0) {
+      if (!kernels::LaunchHcReadRmsNorm(d_streams_, model_.hc_head_read(),
+                                        model_.output_norm(), d_cur_, N, D,
+                                        cfg.rms_eps, stream_)) {
+        if (error) *error = "nemochonk: hc_head_read failed";
+        return false;
+      }
+    } else if (model_.layer(0).is_moe) {
+      const auto& L0 = model_.layer(0);
+      if (!kernels::LaunchHcReadRmsNormPair(
+              d_streams_, L0.hc_attn_read, L0.attn_norm, d_cur_, L0.hc_moe_read,
+              L0.ffn_pre_exp_norm, d_shortcut_, N, D, cfg.rms_eps, stream_)) {
+        if (error) *error = "nemochonk: hc_attn+moe_read failed";
+        return false;
+      }
+    } else {
+      const auto& L0 = model_.layer(0);
+      if (!kernels::LaunchHcReadRmsNorm(d_streams_, L0.hc_attn_read,
+                                        L0.attn_norm, d_cur_, N, D, cfg.rms_eps,
+                                        stream_)) {
+        if (error) *error = "nemochonk: hc_attn_read failed";
+        return false;
+      }
+    }
+  }
+
+  for (std::uint32_t il = 0; il < cfg.n_layer; ++il) {
+    const auto& L = model_.layer(il);
 
     // Mixer: GDP or MQA+Indexer
     if (L.is_gdp) {
       const int gslot = cfg.gdp_slot[il];
       {
         ScopedGpuTimer tm(prof_ ? &prof_->gdp_gemm_ms : nullptr, stream_);
-        if (N <= 5) {
+        if (N <= 7) {
           if (L.wq.kind == L.ssm_alpha.kind) {
             kernels::MultiDenseProj mp{};
             mp.count = 6;
@@ -712,24 +754,20 @@ bool ForwardEngine::RunChunk(SessionState* state,
       }
     }
 
-    // Write mixer output into 3 streams
-    {
-      ScopedGpuTimer tm(prof_ ? &prof_->hc_norm_ms : nullptr, stream_);
-      if (!kernels::LaunchHcWrite(d_streams_, L.hc_attn_mix, L.hc_attn_write,
-                                  d_upd_, N, D, stream_)) {
-        if (error) *error = "nemochonk: hc_attn_write failed";
+    // FFN: None, Dense, or Latent MoE (fused write + next-read!)
+    if (!L.has_ffn) {
+      if (!write_and_prep_next(L.hc_attn_mix, L.hc_attn_write, il + 1)) {
         return false;
       }
+      continue;
     }
-
-    // FFN: None, Dense, or Latent MoE
-    if (!L.has_ffn) continue;
 
     {
       ScopedGpuTimer tm(prof_ ? &prof_->hc_norm_ms : nullptr, stream_);
-      if (!kernels::LaunchHcReadRmsNorm(d_streams_, L.hc_ffn_read, L.ffn_norm,
-                                        d_cur_, N, D, cfg.rms_eps, stream_)) {
-        if (error) *error = "nemochonk: hc_ffn_read failed";
+      if (!kernels::LaunchHcWriteReadRmsNorm(
+              d_streams_, L.hc_attn_mix, L.hc_attn_write, d_upd_, L.hc_ffn_read,
+              L.ffn_norm, d_cur_, N, D, cfg.rms_eps, stream_)) {
+        if (error) *error = "nemochonk: hc_attn_write+ffn_read failed";
         return false;
       }
     }
@@ -739,7 +777,7 @@ bool ForwardEngine::RunChunk(SessionState* state,
     } else {
       ScopedGpuTimer tm(prof_ ? &prof_->dense_ffn_ms : nullptr, stream_);
       const int n_ff = static_cast<int>(cfg.n_ff[il]);
-      const bool fuse_act = (N <= 5);
+      const bool fuse_act = (N <= 7);
       if (!kernels::LaunchDenseLinear(hipblas_, L.ffn_up, d_cur_, d_ffn_mid_,
                                       d_bf16_tmp_, d_w_bf16_scratch_, N, D,
                                       n_ff, false, stream_,
@@ -756,23 +794,12 @@ bool ForwardEngine::RunChunk(SessionState* state,
       }
     }
 
-    {
-      ScopedGpuTimer tm(prof_ ? &prof_->hc_norm_ms : nullptr, stream_);
-      if (!kernels::LaunchHcWrite(d_streams_, L.hc_ffn_mix, L.hc_ffn_write,
-                                  d_upd_, N, D, stream_)) {
-        if (error) *error = "nemochonk: hc_ffn_write failed";
-        return false;
-      }
+    if (!write_and_prep_next(L.hc_ffn_mix, L.hc_ffn_write, il + 1)) {
+      return false;
     }
   }
 
-  // Final head read + output_norm -> d_cur_ [N, D]
-  if (!kernels::LaunchHcReadRmsNorm(d_streams_, model_.hc_head_read(),
-                                    model_.output_norm(), d_cur_, N, D,
-                                    cfg.rms_eps, stream_)) {
-    if (error) *error = "nemochonk: hc_head_read failed";
-    return false;
-  }
+  // Final head read + output_norm is already in d_cur_ via write_and_prep_next.
 
   // Save last token hidden state for MTP
   if (hipMemcpyAsync(state->last_hidden,
@@ -1034,7 +1061,8 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
 bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
                                      const float* d_h_in, float* d_h_out,
                                      std::int32_t* out_token, float* out_prob,
-                                     std::string* error) {
+                                     std::string* error,
+                                     std::uint32_t draft_vocab_override) {
   if (!model_.has_mtp()) {
     if (error) *error = "nemochonk: model has no MTP layer";
     return false;
@@ -1101,17 +1129,25 @@ bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
   }
 
   const auto q4_head = model_.output_draft_q4();
+  const bool use_q4_head = (q4_head.qs != nullptr &&
+                            q4_head.scales != nullptr &&
+                            model_.output_draft_vocab() > 0);
+  const std::uint32_t dv =
+      use_q4_head
+          ? ((draft_vocab_override > 0)
+                 ? std::min(draft_vocab_override, model_.output_draft_vocab())
+                 : model_.output_draft_vocab())
+          : cfg.vocab_size;
   const bool lm_ok =
-      (q4_head.qs != nullptr && q4_head.scales != nullptr)
+      use_q4_head
           ? kernels::LaunchQ4Gemv1(q4_head, d_cur_, d_logits_, D,
-                                   static_cast<int>(cfg.vocab_size), stream_)
+                                   static_cast<int>(dv), stream_)
           : kernels::LaunchDenseLinear(hipblas_, model_.output(), d_cur_,
                                        d_logits_, d_bf16_tmp_, nullptr, 1, D,
                                        static_cast<int>(cfg.vocab_size), false,
                                        stream_);
   if (!lm_ok ||
-      !kernels::LaunchArgmaxConfidence(d_logits_,
-                                       static_cast<int>(cfg.vocab_size),
+      !kernels::LaunchArgmaxConfidence(d_logits_, static_cast<int>(dv),
                                        argmax_scratch_, stream_)) {
     if (error) *error = "nemochonk: MTP greedy lm_head/argmax failed";
     return false;

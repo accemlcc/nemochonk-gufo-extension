@@ -1,3 +1,4 @@
+#include "runtime/mtp_cost.hpp"
 #include "runtime/nemochonk_runtime.hpp"
 
 #include <hip/hip_runtime.h>
@@ -132,7 +133,8 @@ bool Session::Step(std::int32_t token, std::string* error) {
 
 bool Session::DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
                        std::vector<std::int32_t>* proposals, std::string* error,
-                       float conf_floor, MtpPolicy policy) {
+                       float conf_floor, MtpPolicy policy,
+                       std::uint32_t draft_vocab_override) {
   proposals->clear();
   if (!enable_mtp_ || max_drafts == 0 || state_->pos == 0) return true;
 
@@ -152,6 +154,8 @@ bool Session::DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
   std::int32_t cur_tok = anchor_token;
   const std::int32_t eos = model_.tokenizer().eos();
 
+  const MtpCostParams cost_cfg = DefaultMtpCostParams(model_.dense_quant());
+  MtpCostState cost_st{};
   float prefix_prob = 1.0f;
   for (std::uint32_t s = 0; s < steps; ++s) {
     float* h_out = (s % 2 == 0) ? h_ping : h_pong;
@@ -159,9 +163,18 @@ bool Session::DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
     float prob = 0.0f;
     if (!engine_->ForwardMtpGreedy(state_.get(), cur_tok, h_in,
                                    (s + 1 < steps) ? h_out : nullptr, &best_id,
-                                   &prob, error)) {
+                                   &prob, error, draft_vocab_override)) {
       state_->mtp_pos = saved_mtp_pos;
       return false;
+    }
+    if (policy == MtpPolicy::kCost) {
+      if (!MtpCostKeep(cost_cfg, prob, &cost_st)) break;
+      proposals->push_back(best_id);
+      if (best_id == eos) break;
+      if (!MtpCostMore(cost_cfg, prob, cost_st)) break;
+      cur_tok = best_id;
+      h_in = h_out;
+      continue;
     }
     // Only a contiguous prefix can be accepted. In conservative mode,
     // decide whether another GPU pass is worth paying for separately

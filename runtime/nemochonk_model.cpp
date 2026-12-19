@@ -257,7 +257,8 @@ Model::~Model() {
 
 std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
                                    std::string* error,
-                                   DenseQuantMode dense_quant) {
+                                   DenseQuantMode dense_quant,
+                                   std::uint32_t mtp_draft_vocab) {
   core::GgufOpenOptions opts{};
   opts.allow_unsized_tensors = true;
   auto reader = core::GgufReader::OpenFile(gguf_path, error, opts);
@@ -465,12 +466,16 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     return nullptr;
   }
 
-  // Build fast Q4 SoA shadow copy of output.weight (~453 MB) for MTP greedy
+  // Build fast Q4 SoA shortlist shadow copy of output.weight for MTP greedy
   // drafting BEFORE freeing any temporary BF16 output.weight buffer!
   if (model->has_mtp_ && output_bf16_ptr != nullptr &&
       (cfg.d_model % 32u) == 0u) {
+    const std::uint32_t draft_vocab =
+        (mtp_draft_vocab == 0u || mtp_draft_vocab > cfg.vocab_size)
+            ? cfg.vocab_size
+            : mtp_draft_vocab;
     const std::size_t total_blocks =
-        static_cast<std::size_t>(cfg.vocab_size) * (cfg.d_model / 32u);
+        static_cast<std::size_t>(draft_vocab) * (cfg.d_model / 32u);
     void* d_q4_qs = nullptr;
     void* d_q4_sc = nullptr;
     if (gufo::hip::AllocateDeviceOrManaged(&d_q4_qs, total_blocks * 16u) ==
@@ -483,11 +488,13 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
       model->output_draft_q4_.scales = static_cast<std::uint16_t*>(d_q4_sc);
       if (!kernels::LaunchQuantizeBf16ToQ4SoA(
               output_bf16_ptr, model->output_draft_q4_,
-              static_cast<int>(cfg.vocab_size), static_cast<int>(cfg.d_model),
+              static_cast<int>(draft_vocab), static_cast<int>(cfg.d_model),
               nullptr) ||
           hipDeviceSynchronize() != hipSuccess) {
         model->output_draft_q4_ = {};
+        model->output_draft_vocab_ = 0;
       } else {
+        model->output_draft_vocab_ = draft_vocab;
         total_bytes += total_blocks * (16u + sizeof(std::uint16_t));
       }
     } else {

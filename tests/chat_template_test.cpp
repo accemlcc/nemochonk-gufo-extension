@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "chat_template.hpp"
+#include "runtime/mtp_cost.hpp"
 #include "runtime/attention_options.hpp"
 #include "runtime/tokenizer.hpp"
 #include "text_contract.hpp"
@@ -296,6 +298,44 @@ void TestGgufTokenizer(const char* path) {
   std::puts("PASS: NemoChonk GGUF token and checkpoint parity");
 }
 
+void TestMtpCostPolicy() {
+  using namespace gufo::models::nemochonk;
+  const MtpCostParams cfg{0.20f, 0.065f, 1.3f};
+
+  // Fail closed on NaN, negative, and > 1.
+  for (float bad : {NAN, INFINITY, -0.1f, 1.05f}) {
+    MtpCostState st{};
+    assert(!MtpCostKeep(cfg, bad, &st));
+    assert(!MtpCostMore(cfg, bad, st));
+  }
+
+  // Very low confidence (0.15): skip drafting at step 0.
+  {
+    MtpCostState st{};
+    assert(!MtpCostKeep(cfg, 0.15f, &st));
+  }
+
+  // Medium confidence (0.65): accept 1 draft, stop before stepping again.
+  {
+    MtpCostState st{};
+    assert(MtpCostKeep(cfg, 0.65f, &st));
+    assert(!MtpCostMore(cfg, 0.65f, st));
+  }
+
+  // High confidence (0.98): keep a chain of 5-6 drafts.
+  {
+    MtpCostState st{};
+    int kept = 0;
+    for (int s = 0; s < 6; ++s) {
+      if (!MtpCostKeep(cfg, 0.98f, &st)) break;
+      ++kept;
+      if (!MtpCostMore(cfg, 0.98f, st)) break;
+    }
+    assert(kept >= 5);
+  }
+  std::puts("PASS: MTP cost policy tests");
+}
+
 void TestTekkenNum3() {
   CheckVecEq(SplitTekkenNum3("1234567"), {"1", "234", "567"}, "num3_7digits");
   CheckVecEq(SplitTekkenNum3("12345"), {"12", "345"}, "num3_5digits");
@@ -329,6 +369,7 @@ int main() {
   if (const auto* path = std::getenv("NEMOCHONK_TEST_GGUF"))
     TestGgufTokenizer(path);
   TestTekkenNum3();
+  TestMtpCostPolicy();
   std::printf("PASS: nemochonk_chat_template_test\n");
   return 0;
 }

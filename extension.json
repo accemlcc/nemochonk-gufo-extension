@@ -60,7 +60,7 @@
       "providers": [
         "nemochonk"
       ],
-      "help": "Embedded MTP draft stopping policy: classic (default) or conservative"
+      "help": "Embedded MTP draft stopping policy: classic (default), conservative, or cost"
     },
     {
       "name": "--reasoning-effort",

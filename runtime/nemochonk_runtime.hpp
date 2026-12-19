@@ -12,11 +12,12 @@
 
 #include "kernels/rocm/nemochonk_kernels.h"
 #include "runtime/attention_options.hpp"
+#include "runtime/mtp_cost.hpp"
 #include "runtime/tokenizer.hpp"
 
 namespace gufo::models::nemochonk {
 
-enum class MtpPolicy { kClassic, kConservative };
+enum class MtpPolicy { kClassic, kConservative, kCost };
 
 struct Config {
   std::uint32_t block_count{41};
@@ -74,12 +75,6 @@ struct Config {
     return ssm_n_group *
            (ssm_d_state + ssm_householder_count * (ssm_d_state + ssm_v_head_dim));
   }
-};
-
-enum class DenseQuantMode : std::uint8_t {
-  kBf16 = 0,  // Original BF16 dense projections (~8.45 GB/tok)
-  kQ8 = 1,    // On-the-fly Q8_0 SoA on all BF16 projections + lm_head (~4.49 GB/tok)
-  kQ4 = 2,    // On-the-fly Q4_0 SoA on GDP/Dense/Shared + Q8_0 on MQA/Latent/lm_head (~2.65 GB/tok)
 };
 
 struct LayerWeights {
@@ -163,9 +158,12 @@ public:
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
+  static constexpr std::uint32_t kDefaultMtpDraftVocab = 131072;
+
   [[nodiscard]] static std::unique_ptr<Model> Load(
       const std::filesystem::path& gguf_path, std::string* error,
-      DenseQuantMode dense_quant = DenseQuantMode::kBf16);
+      DenseQuantMode dense_quant = DenseQuantMode::kBf16,
+      std::uint32_t mtp_draft_vocab = kDefaultMtpDraftVocab);
 
   [[nodiscard]] const Config& config() const noexcept { return config_; }
   [[nodiscard]] const Tokenizer& tokenizer() const noexcept {
@@ -185,6 +183,9 @@ public:
   [[nodiscard]] kernels::DenseWeight output() const noexcept { return output_; }
   [[nodiscard]] kernels::Q4SoA output_draft_q4() const noexcept {
     return output_draft_q4_;
+  }
+  [[nodiscard]] std::uint32_t output_draft_vocab() const noexcept {
+    return output_draft_vocab_;
   }
   [[nodiscard]] const float* output_norm() const noexcept {
     return output_norm_;
@@ -212,6 +213,7 @@ private:
   const std::uint16_t* tok_embd_{nullptr};
   kernels::DenseWeight output_{};
   kernels::Q4SoA output_draft_q4_{};
+  std::uint32_t output_draft_vocab_{0};
   const float* output_norm_{nullptr};
   const float* hc_head_read_{nullptr};
   std::vector<LayerWeights> layers_;
@@ -320,7 +322,8 @@ public:
   bool ForwardMtpGreedy(SessionState* state, std::int32_t token,
                         const float* d_h_in, float* d_h_out,
                         std::int32_t* out_token, float* out_prob,
-                        std::string* error);
+                        std::string* error,
+                        std::uint32_t draft_vocab_override = 0);
 
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
   [[nodiscard]] std::size_t scratch_bytes() const noexcept {
@@ -440,7 +443,8 @@ public:
   // Embedded MTP (blk.40) speculative decoding:
   bool DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
                 std::vector<std::int32_t>* proposals, std::string* error,
-                float conf_floor = 0.0f, MtpPolicy policy = MtpPolicy::kClassic);
+                float conf_floor = 0.0f, MtpPolicy policy = MtpPolicy::kClassic,
+                std::uint32_t draft_vocab_override = 0);
   bool VerifyTokens(std::span<const std::int32_t> tokens, std::string* error);
   bool Keep(std::uint32_t kept, std::string* error);
 

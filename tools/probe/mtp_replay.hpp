@@ -53,7 +53,8 @@ struct Replay {
     using enum MtpPolicy;
     for (auto [depth, policy] : {std::pair{3, kClassic}, {1, kClassic},
                                  {2, kClassic}, {2, kConservative},
-                                 {3, kConservative}}) {
+                                 {3, kConservative}, {3, kCost},
+                                 {5, kCost}, {6, kCost}}) {
       ClonePrefix(*seed, *session);
       int rounds = 0, proposed = 0, accepted = 0;
       double draft_ms = 0., verify_ms = 0., keep_ms = 0.;
@@ -89,7 +90,10 @@ struct Replay {
         throw std::runtime_error("replay state mismatch");
       std::printf("depth=%d policy=%s rounds=%d accepted=%d proposed=%d "
                   "ms_per_round draft=%.3f verify=%.3f keep=%.3f tok_s=%.2f\n",
-                  depth, policy == kClassic ? "classic" : "conservative",
+                  depth,
+                  policy == kClassic
+                      ? "classic"
+                      : (policy == kConservative ? "conservative" : "cost"),
                   rounds, accepted, proposed, draft_ms / rounds,
                   verify_ms / rounds, keep_ms / rounds,
                   1000. * (ids.size() - prompt) / elapsed);

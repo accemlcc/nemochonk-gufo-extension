@@ -2496,7 +2496,7 @@ bool LaunchQ4Gemv1(Q4SoA w_q4, const float* x, float* y, int in_dim,
 bool LaunchDenseMultiLinear(const MultiDenseProj& proj, const float* x,
                             int n_tokens, int in_dim, hipStream_t stream) {
   if (n_tokens <= 0 || proj.count <= 0) return true;
-  if (n_tokens > 5) return false;
+  if (n_tokens > 7) return false;
   const auto kind = proj.w[0].kind;
   bool uniform = true;
   for (int i = 1; i < proj.count; ++i) {
@@ -2537,8 +2537,12 @@ bool LaunchDenseMultiLinear(const MultiDenseProj& proj, const float* x,
       hipLaunchKernelGGL((Q8MultiLinearKernel<3>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
     else if (n_tokens == 4)
       hipLaunchKernelGGL((Q8MultiLinearKernel<4>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
-    else
+    else if (n_tokens == 5)
       hipLaunchKernelGGL((Q8MultiLinearKernel<5>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 6)
+      hipLaunchKernelGGL((Q8MultiLinearKernel<6>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else
+      hipLaunchKernelGGL((Q8MultiLinearKernel<7>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
   } else {
     if (n_tokens == 1)
       hipLaunchKernelGGL((Q4MultiLinearKernel<1>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
@@ -2548,8 +2552,12 @@ bool LaunchDenseMultiLinear(const MultiDenseProj& proj, const float* x,
       hipLaunchKernelGGL((Q4MultiLinearKernel<3>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
     else if (n_tokens == 4)
       hipLaunchKernelGGL((Q4MultiLinearKernel<4>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
-    else
+    else if (n_tokens == 5)
       hipLaunchKernelGGL((Q4MultiLinearKernel<5>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else if (n_tokens == 6)
+      hipLaunchKernelGGL((Q4MultiLinearKernel<6>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
+    else
+      hipLaunchKernelGGL((Q4MultiLinearKernel<7>), dim3(blocks), dim3(128), 0, stream, proj, x, in_dim, total_rows);
   }
   return hipGetLastError() == hipSuccess;
 }
@@ -2581,7 +2589,7 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
 
   const int blocks = (out_dim + 3) / 4;
   if (w.kind == DenseWeight::Kind::kQ8SoA) {
-    if (n_tokens <= 5 && out_dim <= 1024 && in_dim >= 1024) {
+    if (n_tokens <= 7 && out_dim <= 1024 && in_dim >= 1024) {
       if (n_tokens == 1)
         hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<1>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
       else if (n_tokens == 2)
@@ -2590,8 +2598,12 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
         hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<3>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
       else if (n_tokens == 4)
         hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<4>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
-      else
+      else if (n_tokens == 5)
         hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<5>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+      else if (n_tokens == 6)
+        hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<6>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+      else
+        hipLaunchKernelGGL((Q8GemvSplitKSmallOutKernel<7>), dim3(out_dim), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
       return hipGetLastError() == hipSuccess;
     }
     if (n_tokens == 1)
@@ -2604,6 +2616,10 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
       hipLaunchKernelGGL((Q8GemvSmallBatchKernel<4, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 4, in_dim, out_dim, add_to_y, relu_clamp);
     else if (n_tokens == 5)
       hipLaunchKernelGGL((Q8GemvSmallBatchKernel<5, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 5, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 6)
+      hipLaunchKernelGGL((Q8GemvSmallBatchKernel<6, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 6, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 7)
+      hipLaunchKernelGGL((Q8GemvSmallBatchKernel<7, true>), dim3(blocks), dim3(128), 0, stream, w.q8.qs, w.q8.scales, x, y, 7, in_dim, out_dim, add_to_y, relu_clamp);
     else {
       for (int t0 = 0; t0 < n_tokens; t0 += 8) {
         const int chunk = std::min(8, n_tokens - t0);
@@ -2616,7 +2632,7 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
   }
 
   // Q4SoA path
-  if (n_tokens <= 5 && out_dim <= 1024 && in_dim >= 1024) {
+  if (n_tokens <= 7 && out_dim <= 1024 && in_dim >= 1024) {
     if (n_tokens == 1)
       hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<1>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
     else if (n_tokens == 2)
@@ -2625,8 +2641,12 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
       hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<3>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
     else if (n_tokens == 4)
       hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<4>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
-    else
+    else if (n_tokens == 5)
       hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<5>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+    else if (n_tokens == 6)
+      hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<6>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
+    else
+      hipLaunchKernelGGL((Q4GemvSplitKSmallOutKernel<7>), dim3(out_dim), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, in_dim, out_dim, add_to_y, relu_clamp);
     return hipGetLastError() == hipSuccess;
   }
   if (n_tokens == 1)
@@ -2639,6 +2659,10 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
     hipLaunchKernelGGL((Q4GemvSmallBatchKernel<4, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 4, in_dim, out_dim, add_to_y, relu_clamp);
   else if (n_tokens == 5)
     hipLaunchKernelGGL((Q4GemvSmallBatchKernel<5, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 5, in_dim, out_dim, add_to_y, relu_clamp);
+  else if (n_tokens == 6)
+    hipLaunchKernelGGL((Q4GemvSmallBatchKernel<6, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 6, in_dim, out_dim, add_to_y, relu_clamp);
+  else if (n_tokens == 7)
+    hipLaunchKernelGGL((Q4GemvSmallBatchKernel<7, true>), dim3(blocks), dim3(128), 0, stream, w.q4.qs, w.q4.scales, x, y, 7, in_dim, out_dim, add_to_y, relu_clamp);
   else {
     for (int t0 = 0; t0 < n_tokens; t0 += 8) {
       const int chunk = std::min(8, n_tokens - t0);
@@ -2671,6 +2695,12 @@ bool LaunchBf16MultiLinear(const MultiBf16Proj& proj, const float* x,
   } else if (n_tokens == 5) {
     hipLaunchKernelGGL((Bf16MultiLinearKernel<5>), dim3(blocks), dim3(128), 0,
                        stream, proj, x, in_dim, total_rows);
+  } else if (n_tokens == 6) {
+    hipLaunchKernelGGL((Bf16MultiLinearKernel<6>), dim3(blocks), dim3(128), 0,
+                       stream, proj, x, in_dim, total_rows);
+  } else if (n_tokens == 7) {
+    hipLaunchKernelGGL((Bf16MultiLinearKernel<7>), dim3(blocks), dim3(128), 0,
+                       stream, proj, x, in_dim, total_rows);
   } else {
     return false;
   }
@@ -2684,7 +2714,7 @@ bool LaunchBf16Linear(void* hipblas_handle, const std::uint16_t* w_bf16,
   if (n_tokens <= 0 || out_dim <= 0) return true;
   if (n_tokens <= 8 || hipblas_handle == nullptr || x_bf16_scratch == nullptr) {
     // Split-K (4 waves/row = 1 block/row) for small out_dim <= 1024 to saturate all 40 CUs!
-    if (n_tokens <= 5 && out_dim <= 1024 && in_dim >= 1024 && (in_dim & 7) == 0) {
+    if (n_tokens <= 7 && out_dim <= 1024 && in_dim >= 1024 && (in_dim & 7) == 0) {
       if (n_tokens == 1) {
         hipLaunchKernelGGL((Bf16GemvSplitKSmallOutKernel<1>), dim3(out_dim),
                            dim3(128), 0, stream, w_bf16, x, y, in_dim, out_dim,
@@ -2701,8 +2731,16 @@ bool LaunchBf16Linear(void* hipblas_handle, const std::uint16_t* w_bf16,
         hipLaunchKernelGGL((Bf16GemvSplitKSmallOutKernel<4>), dim3(out_dim),
                            dim3(128), 0, stream, w_bf16, x, y, in_dim, out_dim,
                            add_to_y, relu_clamp);
-      } else {
+      } else if (n_tokens == 5) {
         hipLaunchKernelGGL((Bf16GemvSplitKSmallOutKernel<5>), dim3(out_dim),
+                           dim3(128), 0, stream, w_bf16, x, y, in_dim, out_dim,
+                           add_to_y, relu_clamp);
+      } else if (n_tokens == 6) {
+        hipLaunchKernelGGL((Bf16GemvSplitKSmallOutKernel<6>), dim3(out_dim),
+                           dim3(128), 0, stream, w_bf16, x, y, in_dim, out_dim,
+                           add_to_y, relu_clamp);
+      } else {
+        hipLaunchKernelGGL((Bf16GemvSplitKSmallOutKernel<7>), dim3(out_dim),
                            dim3(128), 0, stream, w_bf16, x, y, in_dim, out_dim,
                            add_to_y, relu_clamp);
       }
@@ -2729,6 +2767,14 @@ bool LaunchBf16Linear(void* hipblas_handle, const std::uint16_t* w_bf16,
     } else if (n_tokens == 5) {
       hipLaunchKernelGGL((Bf16GemvSmallBatchKernel<5, true>), dim3(blocks),
                          dim3(128), 0, stream, w_bf16, x, y, 5, in_dim, out_dim,
+                         add_to_y, relu_clamp);
+    } else if (n_tokens == 6) {
+      hipLaunchKernelGGL((Bf16GemvSmallBatchKernel<6, true>), dim3(blocks),
+                         dim3(128), 0, stream, w_bf16, x, y, 6, in_dim, out_dim,
+                         add_to_y, relu_clamp);
+    } else if (n_tokens == 7) {
+      hipLaunchKernelGGL((Bf16GemvSmallBatchKernel<7, true>), dim3(blocks),
+                         dim3(128), 0, stream, w_bf16, x, y, 7, in_dim, out_dim,
                          add_to_y, relu_clamp);
     } else if (n_tokens <= 8) {
       hipLaunchKernelGGL((Bf16GemvSmallBatchKernel<8, false>), dim3(blocks),
@@ -2794,7 +2840,7 @@ bool LaunchF32Linear(void* hipblas_handle, const float* w_f32, const float* x,
                      bool add_to_y, hipStream_t stream) {
   if (n_tokens <= 0 || out_dim <= 0) return true;
   if (n_tokens <= 8 || hipblas_handle == nullptr) {
-    if (n_tokens <= 5 && out_dim <= 1024 && in_dim >= 1024 && (in_dim & 3) == 0) {
+    if (n_tokens <= 7 && out_dim <= 1024 && in_dim >= 1024 && (in_dim & 3) == 0) {
       if (n_tokens == 1) {
         hipLaunchKernelGGL((F32GemvSplitKSmallOutKernel<1>), dim3(out_dim),
                            dim3(128), 0, stream, w_f32, x, y, in_dim, out_dim,
@@ -2811,8 +2857,16 @@ bool LaunchF32Linear(void* hipblas_handle, const float* w_f32, const float* x,
         hipLaunchKernelGGL((F32GemvSplitKSmallOutKernel<4>), dim3(out_dim),
                            dim3(128), 0, stream, w_f32, x, y, in_dim, out_dim,
                            add_to_y);
-      } else {
+      } else if (n_tokens == 5) {
         hipLaunchKernelGGL((F32GemvSplitKSmallOutKernel<5>), dim3(out_dim),
+                           dim3(128), 0, stream, w_f32, x, y, in_dim, out_dim,
+                           add_to_y);
+      } else if (n_tokens == 6) {
+        hipLaunchKernelGGL((F32GemvSplitKSmallOutKernel<6>), dim3(out_dim),
+                           dim3(128), 0, stream, w_f32, x, y, in_dim, out_dim,
+                           add_to_y);
+      } else {
+        hipLaunchKernelGGL((F32GemvSplitKSmallOutKernel<7>), dim3(out_dim),
                            dim3(128), 0, stream, w_f32, x, y, in_dim, out_dim,
                            add_to_y);
       }
@@ -2838,6 +2892,14 @@ bool LaunchF32Linear(void* hipblas_handle, const float* w_f32, const float* x,
     } else if (n_tokens == 5) {
       hipLaunchKernelGGL((F32GemvSmallBatchKernel<5, true>), dim3(blocks),
                          dim3(128), 0, stream, w_f32, x, y, 5, in_dim, out_dim,
+                         add_to_y);
+    } else if (n_tokens == 6) {
+      hipLaunchKernelGGL((F32GemvSmallBatchKernel<6, true>), dim3(blocks),
+                         dim3(128), 0, stream, w_f32, x, y, 6, in_dim, out_dim,
+                         add_to_y);
+    } else if (n_tokens == 7) {
+      hipLaunchKernelGGL((F32GemvSmallBatchKernel<7, true>), dim3(blocks),
+                         dim3(128), 0, stream, w_f32, x, y, 7, in_dim, out_dim,
                          add_to_y);
     } else {
       for (int t0 = 0; t0 < n_tokens; t0 += 8) {

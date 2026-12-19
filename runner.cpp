@@ -967,8 +967,10 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
                                                      "--mtp-policy")) {
     if (*val == "conservative") {
       mtp_policy = MtpPolicy::kConservative;
+    } else if (*val == "cost") {
+      mtp_policy = MtpPolicy::kCost;
     } else if (*val != "classic") {
-      set_error("--mtp-policy must be classic or conservative");
+      set_error("--mtp-policy must be classic, conservative, or cost");
       return nullptr;
     }
   }
@@ -1097,7 +1099,11 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
                       " mtp_drafts=" +
                       std::to_string(use_mtp ? mtp_drafts_opt : 0) +
                       " mtp_policy=" +
-                      (mtp_policy == MtpPolicy::kClassic ? "classic" : "conservative") +
+                      (mtp_policy == MtpPolicy::kClassic
+                           ? "classic"
+                           : (mtp_policy == MtpPolicy::kConservative
+                                  ? "conservative"
+                                  : "cost")) +
                       " vision=" + (vision ? "on" : "off") +
                       " vision_bytes=" +
                       std::to_string(vision ? vision->resident_bytes() : 0u));

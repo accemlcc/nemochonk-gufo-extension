@@ -123,7 +123,9 @@ int main(int argc, char** argv) {
 
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
-  auto model = Model::Load(model_path, &err, quant_mode);
+  const std::uint32_t load_draft_vocab =
+      (bench_mode || profile_mode) ? 0u : Model::kDefaultMtpDraftVocab;
+  auto model = Model::Load(model_path, &err, quant_mode, load_draft_vocab);
   if (!model) {
     std::fprintf(stderr, "Model::Load failed: %s\n", err.c_str());
     return 1;
@@ -228,7 +230,35 @@ int main(int argc, char** argv) {
     }
     dump("tg N=1", p_tg1, 10);
 
-    // 3. verify N=4 (avg of 5)
+    // 3. verify N=1..7 (all_logits+record_gdp, avg of 5 each) + ForwardMtpGreedy shortlist timing
+    double v_ms[8]{};
+    for (int vn = 1; vn <= 7; ++vn) {
+      std::vector<std::int32_t> tv(vn);
+      for (int k = 0; k < vn; ++k) tv[k] = 1300 + k * 97;
+      // Warmup 1 pass
+      (void)engine->ForwardTrunk(state.get(), tv, true, &logits, nullptr, &err, true);
+      state->pos -= static_cast<std::uint32_t>(vn);
+      auto tvs = std::chrono::steady_clock::now();
+      for (int i = 0; i < 5; ++i) {
+        (void)engine->ForwardTrunk(state.get(), tv, true, &logits, nullptr, &err, true);
+        state->pos -= static_cast<std::uint32_t>(vn);
+      }
+      if (hipStreamSynchronize(engine->stream()) != hipSuccess) return 1;
+      v_ms[vn] = std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - tvs)
+                     .count() /
+                 5.0;
+    }
+    std::printf("\n=== VERIFY N=1..7 (all_logits+record_gdp, avg of 5) ===\n");
+    for (int vn = 1; vn <= 7; ++vn) {
+      const double row_cost =
+          (vn > 1 && v_ms[1] > 0.0)
+              ? (v_ms[vn] - v_ms[1]) / ((vn - 1) * v_ms[1])
+              : 0.0;
+      std::printf("  verify N=%d: %6.2f ms (delta=%+5.2f ms, row_cost=%.3f)\n",
+                  vn, v_ms[vn], v_ms[vn] - v_ms[1], row_cost);
+    }
+
     ProfileBreakdown p_ver4;
     engine->SetProfileBreakdown(&p_ver4);
     for (int i = 0; i < 5; ++i) {
@@ -237,16 +267,40 @@ int main(int argc, char** argv) {
     }
     dump("verify N=4 (all_logits+record_gdp)", p_ver4, 5);
     engine->SetProfileBreakdown(nullptr);
+
+    if (model->has_mtp()) {
+      std::printf("\n=== MTP GREEDY 1-STEP (avg of 10, draft_vocab sweep) ===\n");
+      const std::uint32_t saved_mtp = state->mtp_pos;
+      for (std::uint32_t dv : {65536u, 131072u, 262144u}) {
+        std::int32_t bid = 0;
+        float bprob = 0.0f;
+        // Warmup
+        state->mtp_pos = saved_mtp;
+        (void)engine->ForwardMtpGreedy(state.get(), 1200, state->last_hidden,
+                                       nullptr, &bid, &bprob, &err, dv);
+        auto tds = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) {
+          state->mtp_pos = saved_mtp;
+          if (!engine->ForwardMtpGreedy(state.get(), 1200 + i,
+                                        state->last_hidden, nullptr, &bid,
+                                        &bprob, &err, dv)) {
+            std::fprintf(stderr, "ForwardMtpGreedy failed: %s\n", err.c_str());
+            return 1;
+          }
+        }
+        const double ms_step = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - tds)
+                                   .count() /
+                               10.0;
+        std::printf("  draft_vocab=%6u: %5.2f ms (step_cost=%.3f)\n", dv,
+                    ms_step, v_ms[1] > 0.0 ? ms_step / v_ms[1] : 0.0);
+      }
+      state->mtp_pos = saved_mtp;
+    }
     return 0;
   }
 
   if (bench_mode) {
-    gufo::ext::ChatRequest req;
-    req.messages.emplace_back(gufo::ext::ChatRole::kUser, user_prompt);
-    req.reasoning.enabled = false;
-    const auto rendered = RenderChatPrompt(req);
-    const auto prompt_toks = model->tokenizer().EncodeWithSpecials(
-        rendered.prompt, rendered.literal_spans);
     const auto eos = model->tokenizer().eos();
 
     auto sess = Session::Create(*model, engine, 4096, true, &err);
@@ -311,116 +365,174 @@ int main(int argc, char** argv) {
     std::printf("[BENCH] pp1024 (with MTP sync): %.1f ms (%.1f tok/s)\n",
                 pp1024_ms, 1024000.0 / pp1024_ms);
 
-    // 2. Baseline serial decode (no MTP)
-    sess_nomtp->Reset();
-    (void)sess_nomtp->Prompt(prompt_toks, &err);
-    std::vector<std::int32_t> ref_out;
-    auto b0 = std::chrono::steady_clock::now();
-    std::int32_t tok = argmax(sess_nomtp->LastLogits());
-    for (int i = 0; i < max_new; ++i) {
-      if (tok == eos) break;
-      ref_out.push_back(tok);
-      if (!sess_nomtp->Step(tok, &err)) return 1;
-      tok = argmax(sess_nomtp->LastLogits());
-    }
-    double base_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - b0)
-                         .count();
-    std::printf("[BENCH] no-MTP: %zu toks in %.1f ms -> %.2f tok/s (%.2f ms/tok)\n",
-                ref_out.size(), base_ms, ref_out.size() * 1000.0 / base_ms,
-                base_ms / std::max<std::size_t>(1, ref_out.size()));
-
-    // 3. Sweep MTP drafts & conf_floor with per-phase timing breakdown!
-    struct Cfg { std::uint32_t drafts; float conf; };
-    const Cfg cfgs[] = {
-        {1, 0.0f}, {2, 0.0f}, {2, 0.50f}, {3, 0.0f},
-        {3, 0.50f}, {3, 0.65f}, {4, 0.50f}, {4, 0.65f},
+    // 2. Sweep C++ and German prompts across draft_vocab & MTP policies!
+    struct BenchPrompt { const char* name; std::string text; };
+    const BenchPrompt prompts[] = {
+        {"cpp", user_prompt},
+        {"de", "Erkläre mir ausführlich und verständlich auf Deutsch, wie ein LRU-Cache funktioniert, welche Datenstrukturen man in C++ dafür einsetzt und worauf man bei der Performance achten muss."},
     };
-    for (const auto& c : cfgs) {
-      sess->Reset();
-      (void)sess->Prompt(prompt_toks, &err);
-      std::vector<std::int32_t> out;
-      std::size_t rounds = 0, drafted = 0, accepted = 0;
-      double ms_draft = 0, ms_verify = 0, ms_keep = 0;
-      auto m0 = std::chrono::steady_clock::now();
-      while (static_cast<int>(out.size()) < max_new) {
-        std::int32_t anchor = argmax(sess->LastLogits());
-        if (anchor == eos) break;
-        out.push_back(anchor);
-        if (static_cast<int>(out.size()) >= max_new) break;
-        const std::uint32_t room = static_cast<std::uint32_t>(
-            std::min<int>(c.drafts, max_new - static_cast<int>(out.size())));
-        std::vector<std::int32_t> props;
-        auto td0 = std::chrono::steady_clock::now();
-        if (!sess->DraftMtp(anchor, room, &props, &err, c.conf)) {
-          std::fprintf(stderr, "DraftMtp err: %s\n", err.c_str());
-          return 1;
-        }
-        ms_draft += std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - td0)
-                        .count();
-        if (props.empty()) {
-          if (!sess->Step(anchor, &err)) return 1;
-          continue;
-        }
-        std::vector<std::int32_t> vt;
-        vt.reserve(1 + props.size());
-        vt.push_back(anchor);
-        vt.insert(vt.end(), props.begin(), props.end());
-        auto tv0 = std::chrono::steady_clock::now();
-        if (!sess->VerifyTokens(vt, &err)) {
-          std::fprintf(stderr, "Verify err: %s\n", err.c_str());
-          return 1;
-        }
-        ms_verify += std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - tv0)
-                         .count();
-        std::uint32_t kept = 1;
-        bool hit_eos = false;
-        for (std::uint32_t i = 0; i < props.size(); ++i) {
-          std::int32_t t = argmax(sess->PassLogits(i));
-          if (t != props[i]) break;
-          if (t == eos) {
-            hit_eos = true;
-            break;
+    struct Cfg { MtpPolicy policy; const char* pname; std::uint32_t drafts; float conf; };
+    const Cfg cfgs[] = {
+        {MtpPolicy::kClassic, "classic", 3, 0.50f},
+        {MtpPolicy::kConservative, "conservative", 3, 0.50f},
+        {MtpPolicy::kCost, "cost", 3, 0.0f},
+        {MtpPolicy::kCost, "cost", 5, 0.0f},
+        {MtpPolicy::kCost, "cost", 6, 0.0f},
+    };
+    for (const auto& bp : prompts) {
+      gufo::ext::ChatRequest breq;
+      breq.messages.emplace_back(gufo::ext::ChatRole::kUser, bp.text);
+      breq.reasoning.enabled = false;
+      const auto brend = RenderChatPrompt(breq);
+      const auto btoks = model->tokenizer().EncodeWithSpecials(
+          brend.prompt, brend.literal_spans);
+      std::printf("\n=== BENCH prompt=%s (%zu prompt toks, max_new=%d) ===\n",
+                  bp.name, btoks.size(), max_new);
+
+      struct RefStep {
+        std::int32_t t1{0};
+        std::int32_t t2{0};
+        float l1{-1e30f};
+        float l2{-1e30f};
+      };
+      auto top2 = [](const std::vector<float>& logits) -> RefStep {
+        RefStep r;
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+          const float v = logits[i];
+          if (v > r.l1) {
+            r.l2 = r.l1;
+            r.t2 = r.t1;
+            r.l1 = v;
+            r.t1 = static_cast<std::int32_t>(i);
+          } else if (v > r.l2) {
+            r.l2 = v;
+            r.t2 = static_cast<std::int32_t>(i);
           }
-          out.push_back(t);
-          ++kept;
         }
-        auto tk0 = std::chrono::steady_clock::now();
-        if (!sess->Keep(kept, &err)) {
-          std::fprintf(stderr, "Keep err: %s\n", err.c_str());
-          return 1;
-        }
-        ms_keep += std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - tk0)
-                       .count();
-        ++rounds;
-        drafted += props.size();
-        accepted += (kept - 1);
-        if (hit_eos) break;
+        return r;
+      };
+      sess_nomtp->Reset();
+      (void)sess_nomtp->Prompt(btoks, &err);
+      std::vector<std::int32_t> ref_out;
+      std::vector<RefStep> ref_steps;
+      auto b0 = std::chrono::steady_clock::now();
+      RefStep rstep = top2(sess_nomtp->LastLogits());
+      std::int32_t tok = rstep.t1;
+      for (int i = 0; i < max_new; ++i) {
+        if (tok == eos) break;
+        ref_out.push_back(tok);
+        ref_steps.push_back(rstep);
+        if (!sess_nomtp->Step(tok, &err)) return 1;
+        rstep = top2(sess_nomtp->LastLogits());
+        tok = rstep.t1;
       }
-      double tot_ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - m0)
-                          .count();
-      int first_diff = -1;
-      for (std::size_t i = 0; i < std::min(out.size(), ref_out.size()); ++i) {
-        if (out[i] != ref_out[i]) {
-          first_diff = static_cast<int>(i);
-          break;
+      double base_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - b0)
+                           .count();
+      std::printf("[BENCH:%s] no-MTP: %zu toks in %.1f ms -> %.2f tok/s (%.2f ms/tok)\n",
+                  bp.name, ref_out.size(), base_ms,
+                  ref_out.size() * 1000.0 / base_ms,
+                  base_ms / std::max<std::size_t>(1, ref_out.size()));
+
+      for (std::uint32_t dv : {65536u, 131072u, 262144u}) {
+        for (const auto& c : cfgs) {
+          sess->Reset();
+          (void)sess->Prompt(btoks, &err);
+          std::vector<std::int32_t> out;
+          std::size_t rounds = 0, drafted = 0, accepted = 0;
+          double ms_draft = 0, ms_verify = 0, ms_keep = 0;
+          auto m0 = std::chrono::steady_clock::now();
+          while (static_cast<int>(out.size()) < max_new) {
+            std::int32_t anchor = argmax(sess->LastLogits());
+            if (anchor == eos) break;
+            out.push_back(anchor);
+            if (static_cast<int>(out.size()) >= max_new) break;
+            const std::uint32_t room = static_cast<std::uint32_t>(
+                std::min<int>(c.drafts, max_new - static_cast<int>(out.size())));
+            std::vector<std::int32_t> props;
+            auto td0 = std::chrono::steady_clock::now();
+            if (!sess->DraftMtp(anchor, room, &props, &err, c.conf, c.policy, dv)) {
+              std::fprintf(stderr, "DraftMtp err: %s\n", err.c_str());
+              return 1;
+            }
+            ms_draft += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - td0)
+                            .count();
+            if (props.empty()) {
+              if (!sess->Step(anchor, &err)) return 1;
+              ++rounds;
+              continue;
+            }
+            std::vector<std::int32_t> vt;
+            vt.reserve(1 + props.size());
+            vt.push_back(anchor);
+            vt.insert(vt.end(), props.begin(), props.end());
+            auto tv0 = std::chrono::steady_clock::now();
+            if (!sess->VerifyTokens(vt, &err)) {
+              std::fprintf(stderr, "Verify err: %s\n", err.c_str());
+              return 1;
+            }
+            ms_verify += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - tv0)
+                             .count();
+            std::uint32_t kept = 1;
+            bool hit_eos = false;
+            for (std::uint32_t i = 0; i < props.size(); ++i) {
+              std::int32_t t = argmax(sess->PassLogits(i));
+              if (t != props[i]) break;
+              if (t == eos) {
+                hit_eos = true;
+                break;
+              }
+              out.push_back(t);
+              ++kept;
+            }
+            auto tk0 = std::chrono::steady_clock::now();
+            if (!sess->Keep(kept, &err)) {
+              std::fprintf(stderr, "Keep err: %s\n", err.c_str());
+              return 1;
+            }
+            ms_keep += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - tk0)
+                           .count();
+            ++rounds;
+            drafted += props.size();
+            accepted += (kept - 1);
+            if (hit_eos) break;
+          }
+          double tot_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - m0)
+                              .count();
+          int first_diff = -1;
+          for (std::size_t i = 0; i < std::min(out.size(), ref_out.size()); ++i) {
+            if (out[i] != ref_out[i]) {
+              first_diff = static_cast<int>(i);
+              break;
+            }
+          }
+          const bool exact = (out == ref_out);
+          std::printf(
+              "[BENCH:%s] dv=%6u %-12s d=%u cf=%.2f: %3zu toks in %6.1f ms -> %5.2f tok/s | "
+              "rnd=%2zu dr=%3zu acc=%3zu (%4.1f%%) tok/r=%.2f | "
+              "draft=%4.1f ver=%4.1f keep=%4.1f ms/rnd | exact=%d (diff@%d)\n",
+              bp.name, dv, c.pname, c.drafts, c.conf, out.size(), tot_ms,
+              out.size() * 1000.0 / tot_ms, rounds, drafted, accepted,
+              100.0 * accepted / std::max<std::size_t>(1, drafted),
+              double(out.size()) / std::max<std::size_t>(1, rounds),
+              ms_draft / std::max<std::size_t>(1, rounds),
+              ms_verify / std::max<std::size_t>(1, rounds),
+              ms_keep / std::max<std::size_t>(1, rounds), exact ? 1 : 0, first_diff);
+          if (first_diff >= 0 &&
+              static_cast<std::size_t>(first_diff) < ref_steps.size() &&
+              static_cast<std::size_t>(first_diff) < out.size()) {
+            const RefStep& rs = ref_steps[first_diff];
+            std::printf(
+                "  [DIFF@%d] ref_t1=%d (l1=%.6f) ref_t2=%d (l2=%.6f) gap=%.6f got_tok=%d match_t2=%d\n",
+                first_diff, rs.t1, rs.l1, rs.t2, rs.l2, rs.l1 - rs.l2,
+                out[first_diff], out[first_diff] == rs.t2 ? 1 : 0);
+          }
         }
       }
-      const bool exact = (out == ref_out);
-      std::printf(
-          "[BENCH] MTP d=%u cf=%.2f: %3zu toks in %6.1f ms -> %5.2f tok/s | "
-          "rnd=%2zu dr=%3zu acc=%3zu (%4.1f%%) tok/r=%.2f | "
-          "draft=%4.1f ver=%4.1f keep=%4.1f ms/rnd | exact=%d (diff@%d)\n",
-          c.drafts, c.conf, out.size(), tot_ms, out.size() * 1000.0 / tot_ms,
-          rounds, drafted, accepted, 100.0 * accepted / std::max<std::size_t>(1, drafted),
-          double(out.size()) / std::max<std::size_t>(1, rounds),
-          ms_draft / std::max<std::size_t>(1, rounds),
-          ms_verify / std::max<std::size_t>(1, rounds),
-          ms_keep / std::max<std::size_t>(1, rounds), exact ? 1 : 0, first_diff);
     }
     return 0;
   }
