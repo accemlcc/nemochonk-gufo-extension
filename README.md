@@ -1,51 +1,134 @@
 # nemochonk-gufo-extension
 
-Standalone [Gufo](https://github.com/gufo-org/gufo) source extension for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** targeting [`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) on AMD ROCm / RDNA 3.5 (`gfx1151` Strix Halo).
+Standalone [Gufo](https://github.com/gufo-org/gufo) source extension for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)**, targeting [`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) on AMD ROCm / RDNA 3.5 (`gfx1151` Strix Halo).
 
-## Supported Architecture
+## Highlights
 
-| Component | Specification |
-|---|---|
-| GGUF architecture | `nemochonk` (`gguf:nemochonk`), `d_model = 3072`, `vocab_size = 262144` (`tekken-num3`), NoPE (`context_length = 1,048,576`) |
-| Residual backbone | 40 trunk layers (`blk.0..39`) with 3-stream Hyper-Connections (`hc_mult = 3`) |
-| Linear attention (32 layers) | Gated DeltaProduct (GDP): 24 heads, `d_state = 128`, `v_head_dim = 64`, `r = 3` Householder updates/token, `conv_kernel = 4`, exact `[128, 64]` non-square state |
-| Sparse attention (8 layers) | Multi-Query Attention (16 Q heads, 1 KV head, `head_dim = 256`, NoPE) + Lightning Indexer (4 heads, `dim = 128`, `top_k = 2048`, GPU radix Top-K) |
-| Feed-forward / MoE | 4 dense FFNs, 8 no-FFN layers, 28 Latent MoE layers (`512` MXFP4 routed experts, `top_k = 10`, `latent = 768`, `n_ff_exp = 4096` + 1 BF16 shared expert), `(max(0, 16 * tanh(x / 16)))^2` activation |
-| Speculative decoding | Embedded MTP layer (`blk.40`) with zero-recompute per-token GDP state rollback, Q4_0 SoA shadow draft head (`453 MB`, BF16 exact verify head), and single-pass GPU argmax/confidence drafting (`--speculative mtp`) |
-| Vision (`mmproj`) | Pixtral ViT (30 blocks, `d_vit = 2048`, 2D RoPE, SwiGLU) + 2×2 spatial merger + GELU projector + `[IMG_BREAK]` / `[IMG_END]`, OpenCV `cv2.INTER_CUBIC` (`a = -0.75`, longest-edge `1540`, round-half-even, align `28`), auto-discovered from `mmproj*.gguf` alongside the model |
-| Chat / Reasoning / Tools | Exact Mistral 5 chat template (`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]`, `[INST]`/`[/INST]`, `[THINK]`/`[/THINK]`, `[TOOL_CALLS]name[ARGS]{...}`, `[TOOL_RESULTS]`, `[IMG]`) + Gufo component prefix cache |
+- **Up to `1,266.5 tok/s` prefill (`pp1024`) and `54–62 tok/s` MTP decode** (`q4` hybrid, `attention=all`, `kv_cache=fp8`) on a single Strix Halo (`gfx1151`).
+- **Native Mistral 5 FP8 (`E4M3 + UE8M0`) KV (`528 B/tok`) & Indexer-K (`132 B/tok`) cache** (default): `-48.4%` KV/indexer VRAM and disk-cache footprint (`~2.90 GiB` per 512K session vs `~5.63 GiB` in FP16) and `2×` faster 91K single-token indexer scoring (`0.82 ms`).
+- **Embedded MTP (`blk.40`) speculative decoding** with a 131K Q4 shortlist draft head, calibrated cost-based stopping policy (`--mtp-policy cost`), and O(1) per-token GDP state rollback.
+- **Full RDNA 3.5 (`gfx1151`) custom kernel stack**: chunkwise-WY WMMA GDP prefill, direct Q4/Q8 → FP16 WMMA dense GEMM (zero BF16 weight scratch), `int8 + v_dot4` small-batch & `BN=32` FP16 WMMA grouped MXFP4 MoE, FP16 WMMA + Split-KV MQA Flash-Attention, and fused 3-stream Hyper-Connections.
+- **Zero spills across all 180 HIP kernels** (`0` VGPR/SGPR spills, `0 B` scratch via `llvm-readelf --notes`), plus Pixtral Vision (`mmproj`) and Gufo component prefix/disk caching.
 
-## Benchmarks (AMD Strix Halo `gfx1151`, ROCm 10.1, 124 GiB RAM)
+## Quick Start
 
-Measured on `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`56.19 GiB` resident GPU weights incl. `453 MB` Q4_0 MTP draft head) + `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.15 GiB`):
-
-| Workload / Metric | Result | Notes |
-|---|---|---|
-| Cold model load (56.19 GiB MXFP4+BF16+Q4 draft) | **22.5 s** | Streamed via `WeightUpload` + GPU AoS→SoA MXFP4 repack + Q4_0 draft head |
-| Prompt prefill (`pp512`, trunk only) | **751.3 tok/s** | 681.5 ms — auto-tuned `hipBLASLt` + RDNA 3.5 WMMA grouped MXFP4 MoE |
-| Prompt prefill (`pp512`, MTP sync on) | **720.8 tok/s** | 710.3 ms (3.75× faster than initial baseline) |
-| Prompt prefill (`pp1024`, MTP sync on) | **770.9 tok/s** | 1328.4 ms (`kMaxPrefillChunk = 1024`, BF16 MoE mid buffer) |
-| Decode (`--speculative off`, `--dense-quant bf16`) | **19.2–19.9 tok/s** | 51.0–52.0 ms/tok (`56.19 GiB` weights) |
-| Decode (`--speculative mtp --mtp-drafts 3`, `--dense-quant bf16`) | **35.32 tok/s** | `cf=0.50`, 71.2% acceptance, 2.67 tok/round |
-| On-the-fly `--dense-quant q8` (`52.50 GiB`, `-3.7 GiB`) | **28.6 / 46.77 tok/s** | no-MTP (`31.4` boost) / MTP `d=3 cf=0.50`; `pp1024`: **738.3 tok/s** |
-| On-the-fly `--dense-quant q4` hybrid (`51.11 GiB`, `-5.1 GiB`) | **36.3 / 49.45 tok/s** | no-MTP (`41.4` boost) / MTP `d=4 cf=0.65` (`48.1` at `d=3`); `pp1024`: **740.3 tok/s** |
-| Live `gufo serve llm` (`--speculative mtp --mtp-drafts 3`, `bf16`) | **33.6–38.6 tok/s** | Coding (`256` tok): **36.9 tok/s** (`67.1%` acc); Reasoning: **33.6 tok/s**; Tools: **38.6 tok/s** |
-| Long context (`4815` tokens > `2048` sparse threshold) | **PASS** | Exact needle retrieval via Lightning Indexer + GPU Radix Top-2048 + Sparse MQA |
-| Component RAM prefix cache restore | **0.88 ms** | `4096` cached tokens on `4815`-token multi-turn follow-up: `36.39 s → 5.64 s` |
-| Pixtral Vision (`mmproj` BF16) | **1.81 s / 4.84 s** | Synthetic PNG (`111` prompt tok) / real JPEG (`276` prompt tok) |
-| AMDGPU `gfx1151` kernel codegen | **0 spills / 0 B scratch** | Verified across all HIP kernels (`llvm-readelf --notes`) |
-
-## Installation & Build
-
-Requires Gufo Extension API `>= 0.3.111` (`v0.43.0+`), ROCm/HIP (`gfx1151`), `hipBLAS`, `hipBLASLt`, and `icu-uc`.
-
-### Via `gufo extension install`
+Install the extension into Gufo:
 
 ```bash
 gufo extension install https://github.com/accemlcc/nemochonk-gufo-extension
 ```
 
-### Direct CMake Build (inside a Gufo checkout)
+Place `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` and `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` in the same directory (auto-discovered, or pass `--mmproj /path/to/mmproj.gguf`), then serve the OpenAI-compatible API:
+
+```bash
+gufo serve llm \
+  -m /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  -c 524288 \
+  --dense-quant q4 \
+  --nemochonk-attention all \
+  --kv-cache fp8 \
+  --speculative mtp \
+  --mtp-drafts 5 \
+  --mtp-policy cost \
+  --reasoning-effort high
+```
+
+> For near-lossless all-Q8 dense projections (`+1.39 GiB` weights), switch to `--dense-quant q8 --mtp-policy conservative --mtp-drafts 3` (on Q8, `conservative d=3` currently outperforms `cost`).
+
+One-shot CLI prompt:
+
+```bash
+gufo prompt \
+  -m /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --dense-quant q4 --nemochonk-attention all --kv-cache fp8 \
+  --speculative mtp --mtp-drafts 5 --mtp-policy cost \
+  --prompt "Explain Gated DeltaProduct in three bullet points."
+```
+
+## Benchmarks (AMD Strix Halo `gfx1151`, ROCm 10.1, 124 GiB RAM)
+
+Measured on commit `c06cc01` with `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, `--attention all`, and `--kv-cache fp8`.
+
+### Short-Context & Speculative Sweep (`nemochonk_eval_probe`)
+
+| Metric | `q4` (Hybrid) | `q8` (All-Q8) |
+| --- | ---: | ---: |
+| Resident weights (`131K` draft / `262K` sweep) | `50.89 / 51.11 GiB` | `52.29 / 52.50 GiB` |
+| Prefill `pp512` (`--bench 40` / `--profile`) | **`1,035.0 tok/s`** (`494.7 / 499.1 ms`) | `950.6 tok/s` (`538.6 / 540.6 ms`) |
+| Prefill `pp1024` (`--bench 40` / `--profile`) | **`1,266.5 tok/s`** (`808.5 / 805.6 ms`) | `1,225.6 tok/s` (`835.5 / 833.6 ms`) |
+| Decode `tg N=1` (`--profile`) | **`24.66 ms`** | `32.93 ms` |
+| Verify `N=4` (breakdown) / `N=7` (`--profile`) | **`39.35 / 56.45 ms`** | `46.82 / 63.71 ms` |
+| MTP 1-step (`dv=131072`) | `1.81 ms` | `1.88 ms` |
+| `--bench 40` C++ (`no-MTP` / `131K` / peak) | `42.24` / **`54.05`** (`cost d=5`) / **`59.49 tok/s`** (`262K cost d=6`, `90.3%` acc) | `31.16` / `50.18` (`cons d=3`) / `53.73 tok/s` (`64K cons d=3`, `81.2%` acc) |
+| `--bench 40` German (`no-MTP` / `131K` best) | `41.34` / **`46.34 tok/s`** (`cost d=3`; `46.22` at `d=5`) | `30.98` / `44.29 tok/s` (`cons d=3`; `44.78` at `64K`) |
+| `--bench 40` greedy parity (30 sweeps) | **30/30 `exact=1`** | **30/30 `exact=1`** |
+
+### Long-Context (`91,155` Tokens, Sparse Top-2048, FP8 KV/Indexer-K, Traced)
+
+| Phase | `q4` (Hybrid) | `q8` (All-Q8) |
+| --- | ---: | ---: |
+| `prefill512_sync` | **`608.94 ms`** (`score 44.21 / topk 26.37 / mqa 22.11`) | `643.36 ms` (`43.00 / 25.70 / 21.20`) |
+| `decode1_sync` | **`26.07 ms`** (`0.82 / 0.45 / 0.40`) | `33.95 ms` (`0.80 / 0.42 / 0.39`) |
+| `verify4` | **`43.00 ms`** (`2.95 / 0.51 / 0.79`) | `49.74 ms` (`2.85 / 0.49 / 0.76`) |
+| `mtp_draft` (3 drafts) | **`6.29 ms`** (`0.31 / 0.17 / 0.16`) | `6.47 ms` (`0.31 / 0.17 / 0.16`) |
+| `greedy` (16 rounds, untraced) | **`56.72 tok/s`** (`48.49 ms/rnd`, `28/39` acc) | `44.90 tok/s` (`54.29 ms/rnd`, `23/35` acc) |
+
+On `q4` at 91K, all 44 `greedy_ids` are bit-identical to FP16 KV (`c50e5a5`), and single-token indexer scoring drops `2×` (`1.63 → 0.82 ms`).
+
+### Serving, Memory & Codegen
+
+- **Live `gufo serve llm`** (`q4`, `512K` context × 2 sessions, FP8 KV, `mtp=5/cost`, Pixtral Vision `3.14 GiB`): cold load `22.7 s`, `64.2 / 122.9 GiB` GPU memory used (`50.3 GiB` host RAM free), `62.0 tok/s` (`69.1%` MTP acceptance) on initial HTTP smoke test.
+- **KV + Indexer-K memory** (9 MQA layers: 8 trunk + 1 MTP): `5,940 B/tok` in FP8 (`~2.90 GiB` per 512K session) vs `11,520 B/tok` in FP16 (`~5.63 GiB`, `-48.4%`).
+- **Pixtral Vision** (`mmproj` BF16): `1.81 s` (synthetic PNG, `111` prompt tokens) / `4.84 s` (real JPEG, `276` prompt tokens).
+- **Kernel codegen**: **180 HIP kernels**, `0` VGPR spills, `0` SGPR spills, `0 B` scratch (`llvm-readelf --notes`).
+- For the initial 91K attention-variant comparison baseline (`baseline` / `topk` / `tiled` / `paired` / `all`), see [docs/long-context-91k.md](docs/long-context-91k.md).
+
+## Supported Architecture & Kernel Stack
+
+| Component | Specification & Implementation |
+| --- | --- |
+| GGUF architecture | `nemochonk` (`gguf:nemochonk`), `d_model = 3072`, `vocab_size = 262144` (`tekken-num3`), NoPE (`context_length = 1,048,576`) |
+| Hyper-Connections | 40 trunk layers (`blk.0..39`), `hc_mult = 3`, fused `HcWriteReadRmsNorm` / `HcWriteReadRmsNormPair` with `float4` loads |
+| Linear attention (32L) | Gated DeltaProduct (GDP): 24 heads, `d_state = 128`, `v_head_dim = 64`, `r = 3` Householder updates/tok, `conv_kernel = 4`; chunkwise-WY RDNA 3.5 WMMA prefill + register-resident decode |
+| Sparse attention (8L) | MQA (16 Q heads, 1 KV head, `head_dim = 256`, NoPE) + Lightning Indexer (4×128, `top_k = 2048`): FP8 (`E4M3 + UE8M0`) cache, parallel radix Top-K, WMMA Flash-Attention prefill, Split-KV FP32 decode/verify |
+| Feed-forward / MoE | 4 dense FFNs, 8 no-FFN, 28 Latent MoE (`512` MXFP4 experts, `top_k = 10`, `latent = 768`, `n_ff_exp = 4096` + 1 shared expert), clamped squared ReLU `(max(0, 16 * tanh(x / 16)))^2`; `int8 + v_dot4` small-batch (`N<=8`) & `BN=32` FP16 WMMA grouped prefill (`N>8`), direct Q4/Q8 → FP16 WMMA dense GEMM |
+| Speculative decoding | Embedded MTP (`blk.40`), O(1) per-token GDP state rollback, 131K Q4_0 SoA shortlist draft head (`--speculative mtp`), single-pass GPU argmax/confidence |
+| Vision (`mmproj`) | Pixtral ViT (30 blocks, `d_vit = 2048`, 2D RoPE, SwiGLU) + 2×2 merger + GELU projector, `[IMG_BREAK]`/`[IMG_END]`, OpenCV bicubic (`a = -0.75`, max edge `1540`, align `28`), auto-discovered `mmproj*.gguf` |
+| Chat / Reasoning / Tools | Exact Mistral 5 template (`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]`, `[INST]`/`[/INST]`, `[THINK]`/`[/THINK]`, `[TOOL_CALLS]name[ARGS]{...}`, `[TOOL_RESULTS]`, `[IMG]`) + Gufo component prefix cache |
+
+## Provider Options & Caching
+
+| Option | Values (default) | Description |
+| --- | --- | --- |
+| `--dense-quant` | `bf16` \| `q8` \| `q4` (`bf16`) | On-the-fly GPU quantization of BF16 dense projections at load time. `q8` quantizes all BF16 projections + `output.weight` (`-3.7 GiB`); `q4` keeps sensitive MQA/latent/`ssm_alpha`/`ssm_beta`/`eh_proj`/`output.weight` in Q8 and large GDP/FFN/shared-expert matrices in Q4 (`-5.1 GiB`). |
+| `--kv-cache` | `fp8` \| `fp16` (`fp8`) | KV and Lightning Indexer cache format. `fp8` uses native Mistral 5 `E4M3 + UE8M0` (`528 B/tok` KV, `132 B/tok` Indexer-K). |
+| `--nemochonk-attention` | `baseline` \| `topk` \| `tiled` \| `paired` \| `wmma` \| `all` (`baseline`) | Attention and Lightning Indexer kernel path (see table below; the probe uses `--attention`). |
+| `--mtp-drafts` | `1..7` (`3`) | Maximum tokens proposed per embedded MTP (`blk.40`) round. |
+| `--mtp-policy` | `classic` \| `conservative` \| `cost` (`classic`) | Draft stopping rule: `classic` (per-step cutoff `0.50`), `conservative` (cumulative prefix prob `< 0.90`), or `cost` (calibrated expected-tokens/time ratio from `runtime/mtp_cost.hpp`). |
+| `--reasoning-effort` | `low` \| `high` \| `max` (`high`) | Default `reasoning_effort` in `[MODEL_SETTINGS]` when omitted by the request. |
+
+### `--nemochonk-attention` Modes
+
+| Mode | Behavior |
+| --- | --- |
+| `baseline` | Original scalar radix Top-K, scoring, and MQA kernels. |
+| `topk` | Multi-CU parallel radix Top-K (4–40 workgroups/query from `pos >= 8192`), deterministic ascending-index tie-breaking. |
+| `tiled` | Reuses historical indexer keys across queries (`IndexerScoreFp8Dec` for `N<5`, FP16 WMMA for `N>=5`). |
+| `paired` | Pairs two query heads with shared 128-bit KV loads for FP16 sparse MQA. |
+| `wmma` | Single-pass FP16 WMMA Flash-Attention (`N>8`) + Split-KV FP32 MQA (`N<=8`). |
+| `all` | Combines `topk`, `tiled`, `wmma`, and prefill-only `paired` (for FP16 KV). |
+
+### Prefix Cache & Gufo Control
+
+- **Disk-cache identity**: `fp8` uses `payload_layout=nemochonk-rocm-v2-fp8-mqa-idx-f32-gdp` (component layout v2) and `fp16` uses `payload_layout=nemochonk-rocm-v1-f16-mqa-idx-f32-gdp` (v1). Different quantization, attention, KV, and MTP modes keep separate cache identities.
+- **Reuse verification**: The extension exposes shared system/tools/settings prefixes and stable boundaries before replaceable final user turns. Check `cached_tokens`, `prefill_tokens`, and `ttft_ms` in the server log across follow-up turns.
+- **Gufo Control**: See the commented NemoChonk entry in [Gufo Control's example configuration](https://github.com/accemlcc/gufo-control/blob/main/config.example.yaml). Decode executes serially across sessions.
+
+## Build, Tests & Profiling
+
+Requires Gufo Extension API `>= 0.3.111` (`v0.43.0+`), ROCm/HIP (`gfx1151`), `hipBLAS`, `hipBLASLt`, and `icu-uc`.
+
+### Direct CMake Build & CTest
 
 ```bash
 cmake -S /path/to/gufo -B build/nemochonk -G Ninja \
@@ -56,123 +139,38 @@ cmake -S /path/to/gufo -B build/nemochonk -G Ninja \
   -DGUFO_EXTENSIONS_FROM_LOCK=OFF \
   -DBUILD_TESTING=ON
 
-cmake --build build/nemochonk --target gufo nemochonk_tests --parallel
+cmake --build build/nemochonk --target gufo nemochonk_tests nemochonk_eval_probe --parallel
 ctest --test-dir build/nemochonk -R '^nemochonk\.' --output-on-failure
 ```
 
-### CPU checks with a local GGUF
-
-The chat test runs without model files by default. Set `NEMOCHONK_TEST_GGUF`
-to exercise the real tokenizer on a long tool result and two alternative
-follow-up questions. The test checks the token sequence, shared and stable
-prefix lengths, and simulated image rows. It reads GGUF metadata without
-loading weights onto a GPU.
+This runs `3/3` tests: `nemochonk.chat_template` (CPU), `nemochonk.kernels` (GPU, incl. FP8 KV/indexer, WMMA/Split-KV MQA, Q4/Q8 WMMA, and MXFP4 MoE), and `nemochonk.vision` (GPU). To test the real GGUF tokenizer without GPU weights:
 
 ```bash
 NEMOCHONK_TEST_GGUF=/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   ctest --test-dir build/nemochonk -R '^nemochonk[.]chat_template$' -V
 ```
 
-## Usage
+### Benchmarking with `nemochonk_eval_probe`
 
-### Serve OpenAI-compatible API (with MTP + auto-discovered Pixtral Vision)
-
-Place `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` and `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` in the same directory (or pass `--mmproj /path/to/mmproj.gguf`):
+On systems with a small default `ulimit -l` (e.g. `8 MiB`), launch standalone full-model GPU binaries with `LimitMEMLOCK=infinity` (for example via `systemd-run --user --wait --pipe --collect --property=LimitMEMLOCK=infinity`) and stop any competing server first:
 
 ```bash
-gufo serve llm \
-  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --context 32768 \
-  --speculative mtp \
-  --mtp-drafts 3 \
-  --reasoning-effort high
+PROBE=build/nemochonk/extensions/build/nemochonk/build/nemochonk_eval_probe
+MODEL=/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+
+# Short-context breakdown (pp512, pp1024, tg N=1, verify N=1..7, MTP draft sweep)
+"$PROBE" "$MODEL" --quant q4 --attention all --kv-cache fp8 --profile
+
+# Prefill + MTP policy/vocab sweep with exact greedy parity check
+"$PROBE" "$MODEL" --quant q4 --attention all --kv-cache fp8 --bench 40
+
+# Traced 91K long-context profile (add --wall-only to omit HIP events, or omit --context for 512..256K sweep)
+"$PROBE" "$MODEL" --quant q4 --profile-long --context 91155 --attention all --kv-cache fp8
+
+# Compare attention variants from a cloned shared prefix
+"$PROBE" "$MODEL" --quant q4 --profile-long --context 91155 --compare
 ```
 
-### Gufo Control and cache reuse
-
-The commented NemoChonk entry in [Gufo Control's example configuration](https://github.com/accemlcc/gufo-control/blob/main/config.example.yaml)
-shows a direct launch with Q4, MTP, vision, two sessions and a 32 GiB disk
-cache. Use one managed entry per service. Direct launch leaves model selection
-in external clients such as Hermes to the operator. Decode is serial across
-sessions.
-
-The extension reports the shared system/tools/settings prefix and, when
-applicable, a stable boundary before a replaceable final text question or
-generation-only empty thought. Gufo decides which checkpoints to retain.
-To verify reuse, compare `cached_tokens`, `prefill_tokens` and `ttft_ms` in
-the server log for requests with identical history and different final
-questions. A changed system prompt, tool schema or earlier turn can shorten
-the matching prefix.
-
-### Provider Options
-
-- `--mtp-drafts <1..7>`: Maximum tokens proposed per embedded MTP (`blk.40`) step (default `3`; confidence cutoff `0.50`).
-- `--mtp-policy <classic|conservative>`: Draft continuation policy for embedded MTP (default `classic`). `conservative` tracks cumulative prefix probability across draft steps and stops drafting further tokens once it drops below `0.90` (faster on 90K+ agent turns: `+2–3 tok/s` across real recorded turns).
-- `--reasoning-effort <low|high|max>`: Default `reasoning_effort` in `[MODEL_SETTINGS]` when the request does not specify one (default `high`).
-- `--dense-quant <bf16|q8|q4>`: On-the-fly GPU quantization of the BF16 dense projections at model load time (default `bf16`). `q8` quantizes all BF16 projections + `output.weight` to Q8_0 SoA (`-3.7 GiB`, ~lossless); `q4` uses a hybrid layout (large GDP/FFN/shared-expert matrices in Q4_0 SoA, sensitive MQA/latent/`ssm_alpha`/`ssm_beta`/`eh_proj`/`output.weight` in Q8_0 SoA, `-5.1 GiB`). Prefill (`N > 8`) dequantizes on the fly into a shared scratch buffer and runs auto-tuned `hipBLASLt` BF16 GEMM.
-- `--nemochonk-attention <baseline|topk|tiled|paired|all>`: Attention and Lightning Indexer kernel variant (default `baseline`; `all` enables multi-CU parallel radix Top-K, 4×4 query/key tiled scoring, and prefill MQA KV-sharing).
-
-### Experimental long-context attention
-
-The default `baseline` retains the original kernels. The probe accepts
-`--attention` and Gufo accepts `--nemochonk-attention` with the same values.
-
-| Value | Behavior |
-|---|---|
-| `topk` | Split exact FP32 radix selection across 4–40 workgroups per query starting at position 8192. Resolve equal keys by increasing index. |
-| `tiled` | Reuse four historical keys across one, two or four queries per wave for the 4 × 128 indexer. |
-| `paired` | Process pairs of query heads with shared 128-bit KV loads for sparse MQA. |
-| `all` | Enable parallel selection and tiled scoring. Share KV loads only for prefill batches above eight tokens. |
-
-Top-K stays at 2048. Selection order and floating-point reduction order
-can change outputs. Each experimental mode has a separate disk-cache identity.
-See the [91K comparison on gfx1151](docs/long-context-91k.md) for timings,
-output parity on the synthetic continuation and limits of the measurement.
-
-Build the probe with `BUILD_TESTING=ON`. From the Gufo checkout, set
-`MODEL` to the MXFP4 GGUF. The probe loads its own full model and KV state.
-Run it with sufficient free GPU memory and no competing inference workload.
-
-```bash
-cmake --build build/nemochonk --target nemochonk_eval_probe nemochonk_tests --parallel
-bin=build/nemochonk/extensions/build/nemochonk/build
-"$bin/nemochonk_kernels_test" || exit $?
-"$bin/nemochonk_eval_probe" "$MODEL" --quant q4 --profile-long \
-  --context 91155 --compare
-```
-
-With `--compare`, supply one context size. The probe prepares a shared
-prefix ending 512 tokens before the target, then clones its KV, recurrent
-and MTP state for each variant. The first pass records HIP events. Two
-more passes measure wall times in reverse and forward order. The greedy
-token IDs are logged for comparison. `--attention` chooses the prefix
-implementation (default `baseline`). The comparison measures the cost of
-continuing the same state. To test the effect of a variant over a complete
-history, run it separately with `--attention` and omit `--compare`.
-
-Omit `--context` to grow one synthetic history through 512, 8192, 32768,
-65536, 98304, 131072 and 262144 tokens. Each target measures the last 512
-prefill tokens, 10 single-token steps (both with MTP synchronization),
-five four-token verifications (excluding Keep), and five draft runs
-(up to three tokens, no confidence cutoff). `pos` is the actual starting
-position. HIP-event times sum the score, selection and attention kernels
-across layers and batches, averaged per run. Add `--wall-only` to omit event
-instrumentation and compare wall times.
-
-At the final target the probe also reports up to 16 untraced greedy MTP
-rounds including verification and Keep, using three drafts and a 0.50
-confidence cutoff. Compare `ms_per_round` alongside accepted/proposed counts.
-These synthetic timings exclude HTTP, disk cache and client overhead.
-
-### One-shot CLI Prompt
-
-```bash
-gufo prompt \
-  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --speculative mtp --mtp-drafts 3 \
-  --prompt "Explain Gated DeltaProduct in three bullet points."
-```
-
-## Model Weight License
+## License
 
 This extension code is licensed under the MIT License (see [LICENSE](LICENSE)). The model weights (`NemoChonk-Nano-95B-A7B-Preview`) are distributed separately by Mistral AI / ggml-org under the **Mistral 5 Ecosystem Open Weight License** (`LICENSE.md` in the model repository).
