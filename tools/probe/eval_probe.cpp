@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     std::fprintf(
         stderr,
         "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--bench|--profile|prompt] [max_new_tokens=64]\n"
-        "  --profile-long [--context 512..262144] [--attention baseline|topk|tiled|paired|all] [--wall-only] [--compare]\n"
+        "  --profile-long [--context 512..262144] [--attention baseline|topk|tiled|paired|wmma|all] [--wall-only] [--compare]\n"
         "  --mtp-replay PROMPT_TOKENS [--attention MODE] < transcript.i32\n",
         argv[0]);
     return 2;
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
       return 2;
     }
   } else if ((profile_long && (bench_mode || profile_mode || !pos_args.empty())) ||
-      (!profile_long && (wall_only || !targets.empty() || !variant.empty()))) {
+             (!profile_long && (wall_only || !targets.empty()))) {
     std::fprintf(stderr, "Use --profile-long alone with its profiling options\n");
     return 2;
   }

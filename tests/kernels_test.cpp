@@ -847,7 +847,6 @@ void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
         const DenseWeight dw =
             (mode == 0) ? DenseWeight::FromQ8(q8) : DenseWeight::FromQ4(q4);
         const auto& wf = (mode == 0) ? w_q8_f : w_q4_f;
-        const auto& wbf_deq = (mode == 0) ? q8_deq_bf : q4_deq_bf;
         CHECK_HIP(hipMemcpy(d_y, y_init.data(), y_init.size() * sizeof(float),
                             hipMemcpyHostToDevice));
         assert(LaunchDenseLinear(blas, dw, d_x, d_y, d_xbf, d_deq, N, in_dim,
@@ -860,13 +859,8 @@ void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
           for (int o = 0; o < out_dim; ++o) {
             double acc = 0.0;
             for (int i = 0; i < in_dim; ++i) {
-              const float xv =
-                  (N > 8) ? HostBf16ToF32(HostF32ToBf16(x[t * in_dim + i]))
-                          : x[t * in_dim + i];
-              const float wv =
-                  (N > 8) ? HostBf16ToF32(wbf_deq[std::size_t(o) * in_dim + i])
-                          : wf[std::size_t(o) * in_dim + i];
-              acc += double(wv) * xv;
+              acc += double(wf[std::size_t(o) * in_dim + i]) *
+                     x[std::size_t(t) * in_dim + i];
             }
             float val = static_cast<float>(acc);
             if (relu_lim > 0.0f) val = clamp_relu_sqr(val, relu_lim);
@@ -877,7 +871,7 @@ void TestDenseQuantLinear(hipblasHandle_t blas, std::mt19937& rng) {
         char label[64];
         std::snprintf(label, sizeof(label), "%sLinear O=%d N=%d",
                       mode == 0 ? "Q8" : "Q4", out_dim, N);
-        AssertErr(label, MaxAbsErr(got, ref), 5e-4f);
+        AssertErr(label, MaxAbsErr(got, ref), (N > 8) ? 3e-3f : 5e-4f);
       }
 
       // MultiLinear check at N=1, 4, 6, 7 for out_dim=256 (3 outputs)
@@ -1220,6 +1214,366 @@ void TestSmallBatch67Extra(hipblasHandle_t blas, std::mt19937& rng) {
   }
 }
 
+void TestDenseQuantWmmaX16(std::mt19937& rng) {
+  if (!IsRdna3DenseWmmaAvailable()) {
+    std::puts("  SKIP: TestDenseQuantWmmaX16 (non-RDNA3 device)");
+    return;
+  }
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+  auto h2f = [](std::uint16_t u) -> float {
+    __half h;
+    std::memcpy(static_cast<void*>(&h), &u, 2);
+    return __half2float(h);
+  };
+  auto clamp_relu_sqr = [](float v, float limit) -> float {
+    if (v <= 0.0f) return 0.0f;
+    const float t = (limit > 0.0f) ? (limit * std::tanh(v / limit)) : v;
+    return t * t;
+  };
+  const int in_dim = 256;
+  for (int out_dim : {24, 72, 256, 1280}) {
+    std::vector<std::uint16_t> w_bf(std::size_t(out_dim) * in_dim);
+    for (auto& v : w_bf) v = HostF32ToBf16(dist(rng));
+    auto* d_wbf = ToDev(w_bf);
+    const std::size_t n_blocks = std::size_t(out_dim) * (in_dim / 32);
+    Q8SoA q8{DevAlloc<std::int8_t>(n_blocks * 32),
+             DevAlloc<std::uint16_t>(n_blocks)};
+    Q4SoA q4{DevAlloc<std::uint8_t>(n_blocks * 16),
+             DevAlloc<std::uint16_t>(n_blocks)};
+    assert(LaunchQuantizeBf16ToQ8SoA(d_wbf, q8, out_dim, in_dim, nullptr));
+    assert(LaunchQuantizeBf16ToQ4SoA(d_wbf, q4, out_dim, in_dim, nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto q8_qs = FromDev(q8.qs, n_blocks * 32);
+    const auto q8_sc = FromDev(q8.scales, n_blocks);
+    const auto q4_qs = FromDev(q4.qs, n_blocks * 16);
+    const auto q4_sc = FromDev(q4.scales, n_blocks);
+    std::vector<float> w_q8_f(w_bf.size()), w_q4_f(w_bf.size());
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+      const float s8 = h2f(q8_sc[b]);
+      const float s4 = h2f(q4_sc[b]);
+      for (int i = 0; i < 32; ++i) w_q8_f[b * 32 + i] = float(q8_qs[b * 32 + i]) * s8;
+      for (int j = 0; j < 16; ++j) {
+        const std::uint8_t byte = q4_qs[b * 16 + j];
+        w_q4_f[b * 32 + j] = float(int(byte & 0x0f) - 8) * s4;
+        w_q4_f[b * 32 + 16 + j] = float(int(byte >> 4) - 8) * s4;
+      }
+    }
+
+    for (int N : {17, 65, 130, 300}) {
+      const int n16 = (N + 15) & ~15;
+      std::vector<float> x(std::size_t(N) * in_dim);
+      std::vector<float> y_init(std::size_t(N) * out_dim);
+      for (auto& v : x) v = dist(rng);
+      for (auto& v : y_init) v = dist(rng);
+      auto* d_x = ToDev(x);
+      auto* d_x16 = DevAlloc<std::uint16_t>(std::size_t(n16) * in_dim);
+      auto* d_y = DevAlloc<float>(std::size_t(N) * out_dim);
+      assert(LaunchPackF32ToX16(d_x, d_x16, N, in_dim, nullptr));
+      const bool add_y = (N == 65 || N == 300);
+      const float relu_lim = (N == 130 && out_dim == 72) ? 16.0f : 0.0f;
+
+      for (int mode = 0; mode < 2; ++mode) {
+        const DenseWeight dw =
+            (mode == 0) ? DenseWeight::FromQ8(q8) : DenseWeight::FromQ4(q4);
+        const auto& wf = (mode == 0) ? w_q8_f : w_q4_f;
+        CHECK_HIP(hipMemcpy(d_y, y_init.data(), y_init.size() * sizeof(float),
+                            hipMemcpyHostToDevice));
+        assert(LaunchDenseLinearX16(dw, d_x16, d_y, N, in_dim, out_dim, add_y,
+                                    nullptr, relu_lim));
+        CHECK_HIP(hipDeviceSynchronize());
+        const auto got = FromDev(d_y, y_init.size());
+        std::vector<float> ref(y_init.size());
+        float max_ref = 0.0f;
+        for (int t = 0; t < N; ++t) {
+          for (int o = 0; o < out_dim; ++o) {
+            double acc = 0.0;
+            for (int i = 0; i < in_dim; ++i)
+              acc += double(wf[std::size_t(o) * in_dim + i]) *
+                     x[std::size_t(t) * in_dim + i];
+            float v = static_cast<float>(acc);
+            if (relu_lim > 0.0f) v = clamp_relu_sqr(v, relu_lim);
+            if (add_y) v += y_init[std::size_t(t) * out_dim + o];
+            ref[std::size_t(t) * out_dim + o] = v;
+            max_ref = std::max(max_ref, std::fabs(v));
+          }
+        }
+        char label[64];
+        std::snprintf(label, sizeof(label), "%sWmmaX16 O=%d N=%d",
+                      mode == 0 ? "Q8" : "Q4", out_dim, N);
+        AssertErr(label, MaxAbsErr(got, ref) / std::max(1.0f, max_ref), 3e-3f);
+      }
+
+      // Fused 2-layer Crelu2->x16 + down(add_to_y=true) check on out_dim == 256.
+      if (out_dim == 256 && (N == 17 || N == 130)) {
+        const int down_out = 128;
+        std::vector<std::uint16_t> wd_bf(std::size_t(down_out) * out_dim);
+        for (auto& v : wd_bf) v = HostF32ToBf16(dist(rng));
+        auto* d_wdbf = ToDev(wd_bf);
+        const std::size_t dn_blocks = std::size_t(down_out) * (out_dim / 32);
+        Q4SoA q4d{DevAlloc<std::uint8_t>(dn_blocks * 16),
+                  DevAlloc<std::uint16_t>(dn_blocks)};
+        Q8SoA q8d{DevAlloc<std::int8_t>(dn_blocks * 32),
+                  DevAlloc<std::uint16_t>(dn_blocks)};
+        assert(LaunchQuantizeBf16ToQ4SoA(d_wdbf, q4d, down_out, out_dim, nullptr));
+        assert(LaunchQuantizeBf16ToQ8SoA(d_wdbf, q8d, down_out, out_dim, nullptr));
+        CHECK_HIP(hipDeviceSynchronize());
+        const auto q4d_qs = FromDev(q4d.qs, dn_blocks * 16);
+        const auto q4d_sc = FromDev(q4d.scales, dn_blocks);
+        const auto q8d_qs = FromDev(q8d.qs, dn_blocks * 32);
+        const auto q8d_sc = FromDev(q8d.scales, dn_blocks);
+        std::vector<float> wd_q4_f(wd_bf.size()), wd_q8_f(wd_bf.size());
+        for (std::size_t b = 0; b < dn_blocks; ++b) {
+          const float s4 = h2f(q4d_sc[b]);
+          const float s8 = h2f(q8d_sc[b]);
+          for (int i = 0; i < 32; ++i)
+            wd_q8_f[b * 32 + i] = float(q8d_qs[b * 32 + i]) * s8;
+          for (int j = 0; j < 16; ++j) {
+            const std::uint8_t byte = q4d_qs[b * 16 + j];
+            wd_q4_f[b * 32 + j] = float(int(byte & 0x0f) - 8) * s4;
+            wd_q4_f[b * 32 + 16 + j] = float(int(byte >> 4) - 8) * s4;
+          }
+        }
+        std::vector<float> d_init(std::size_t(N) * down_out);
+        for (auto& v : d_init) v = dist(rng);
+        auto* d_mid_x16 = DevAlloc<std::uint16_t>(std::size_t(n16) * out_dim);
+        auto* d_out = DevAlloc<float>(std::size_t(N) * down_out);
+        for (int mode = 0; mode < 2; ++mode) {
+          const DenseWeight up_w =
+              (mode == 0) ? DenseWeight::FromQ8(q8) : DenseWeight::FromQ4(q4);
+          const DenseWeight dn_w =
+              (mode == 0) ? DenseWeight::FromQ8(q8d) : DenseWeight::FromQ4(q4d);
+          const auto& wuf = (mode == 0) ? w_q8_f : w_q4_f;
+          const auto& wdf = (mode == 0) ? wd_q8_f : wd_q4_f;
+          CHECK_HIP(hipMemcpy(d_out, d_init.data(), d_init.size() * sizeof(float),
+                              hipMemcpyHostToDevice));
+          assert(LaunchDenseLinearX16Crelu2ToX16(up_w, d_x16, d_mid_x16, N,
+                                                 in_dim, out_dim, 16.0f,
+                                                 nullptr));
+          assert(LaunchDenseLinearX16(dn_w, d_mid_x16, d_out, N, out_dim,
+                                      down_out, true, nullptr));
+          CHECK_HIP(hipDeviceSynchronize());
+          const auto got = FromDev(d_out, d_init.size());
+          std::vector<float> ref(d_init.size());
+          float max_ref = 0.0f;
+          for (int t = 0; t < N; ++t) {
+            std::vector<float> mid(out_dim);
+            for (int m = 0; m < out_dim; ++m) {
+              double a = 0.0;
+              for (int i = 0; i < in_dim; ++i)
+                a += double(wuf[std::size_t(m) * in_dim + i]) *
+                     x[std::size_t(t) * in_dim + i];
+              mid[m] = clamp_relu_sqr(static_cast<float>(a), 16.0f);
+            }
+            for (int o = 0; o < down_out; ++o) {
+              double a = d_init[std::size_t(t) * down_out + o];
+              for (int m = 0; m < out_dim; ++m)
+                a += double(wdf[std::size_t(o) * out_dim + m]) * mid[m];
+              ref[std::size_t(t) * down_out + o] = static_cast<float>(a);
+              max_ref = std::max(max_ref, std::fabs(static_cast<float>(a)));
+            }
+          }
+          char label[64];
+          std::snprintf(label, sizeof(label), "%sCrelu2X16 N=%d",
+                        mode == 0 ? "Q8" : "Q4", N);
+          AssertErr(label, MaxAbsErr(got, ref) / std::max(1.0f, max_ref), 3e-3f);
+        }
+        CHECK_HIP(hipFree(d_wdbf));
+        CHECK_HIP(hipFree(q4d.qs));
+        CHECK_HIP(hipFree(q4d.scales));
+        CHECK_HIP(hipFree(q8d.qs));
+        CHECK_HIP(hipFree(q8d.scales));
+        CHECK_HIP(hipFree(d_mid_x16));
+        CHECK_HIP(hipFree(d_out));
+      }
+
+      CHECK_HIP(hipFree(d_x));
+      CHECK_HIP(hipFree(d_x16));
+      CHECK_HIP(hipFree(d_y));
+    }
+    CHECK_HIP(hipFree(d_wbf));
+    CHECK_HIP(hipFree(q8.qs));
+    CHECK_HIP(hipFree(q8.scales));
+    CHECK_HIP(hipFree(q4.qs));
+    CHECK_HIP(hipFree(q4.scales));
+  }
+}
+
+void TestMqaWmmaAndSplitKV(std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+  constexpr int max_kv = 2500;
+  constexpr int n_heads = 16;
+  constexpr int head_dim = 256;
+  const float scale = 1.0f / std::sqrt(float(head_dim));
+  auto h2f = [](std::uint16_t u) -> float {
+    __half h;
+    std::memcpy(static_cast<void*>(&h), &u, 2);
+    return __half2float(h);
+  };
+
+  std::vector<float> k_all(std::size_t(max_kv) * head_dim);
+  std::vector<float> v_all(std::size_t(max_kv) * head_dim);
+  for (auto& x : k_all) x = dist(rng);
+  for (auto& x : v_all) x = dist(rng);
+  auto* d_kf = ToDev(k_all);
+  auto* d_vf = ToDev(v_all);
+  auto* d_kc = DevAlloc<std::uint16_t>(k_all.size());
+  auto* d_vc = DevAlloc<std::uint16_t>(v_all.size());
+  assert(LaunchKvCacheAppendFp16(d_kf, d_vf, d_kc, d_vc, 0, max_kv, head_dim,
+                                 nullptr));
+  CHECK_HIP(hipDeviceSynchronize());
+  const auto kc_h = FromDev(d_kc, k_all.size());
+  const auto vc_h = FromDev(d_vc, v_all.size());
+
+  auto cpu_mqa = [&](const std::vector<float>& q,
+                     const std::vector<std::int32_t>* topk, int pos0, int n_tok,
+                     int top_k) {
+    std::vector<float> ref(std::size_t(n_tok) * n_heads * head_dim, 0.0f);
+    for (int t = 0; t < n_tok; ++t) {
+      const int valid = pos0 + t + 1;
+      for (int h = 0; h < n_heads; ++h) {
+        const float* qp = q.data() + (std::size_t(t) * n_heads + h) * head_dim;
+        const int n_keys = topk ? top_k : valid;
+        std::vector<double> scores(n_keys, -1e30);
+        double mx = -1e30;
+        for (int m = 0; m < n_keys; ++m) {
+          const int j = topk ? (*topk)[std::size_t(t) * top_k + m] : m;
+          if (j < 0 || j >= valid) continue;
+          double dot = 0.0;
+          for (int d = 0; d < head_dim; ++d)
+            dot += double(qp[d]) * h2f(kc_h[std::size_t(j) * head_dim + d]);
+          scores[m] = dot * scale;
+          mx = std::max(mx, scores[m]);
+        }
+        std::vector<double> w(n_keys, 0.0);
+        double sum = 0.0;
+        if (mx > -1e29) {
+          for (int m = 0; m < n_keys; ++m) {
+            const int j = topk ? (*topk)[std::size_t(t) * top_k + m] : m;
+            if (j < 0 || j >= valid) continue;
+            w[m] = std::exp(scores[m] - mx);
+            sum += w[m];
+          }
+        }
+        const double inv = (sum > 0.0) ? (1.0 / sum) : 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+          double acc = 0.0;
+          for (int m = 0; m < n_keys; ++m) {
+            const int j = topk ? (*topk)[std::size_t(t) * top_k + m] : m;
+            if (j < 0 || j >= valid) continue;
+            acc += w[m] * h2f(vc_h[std::size_t(j) * head_dim + d]);
+          }
+          ref[(std::size_t(t) * n_heads + h) * head_dim + d] =
+              static_cast<float>(acc * inv);
+        }
+      }
+    }
+    return ref;
+  };
+
+  auto make_topk = [&](int n_tok, int pos0, int top_k) {
+    std::vector<std::int32_t> topk(std::size_t(n_tok) * top_k, -1);
+    std::uniform_int_distribution<int> pd(0, max_kv - 1);
+    for (int t = 0; t < n_tok; ++t) {
+      const int valid = pos0 + t + 1;
+      for (int m = 0; m < top_k; ++m) {
+        if (m % 17 == 16 || (m >= 60 && m < 128 && top_k == 2048)) {
+          topk[std::size_t(t) * top_k + m] = -1;
+        } else {
+          topk[std::size_t(t) * top_k + m] = pd(rng) % valid;
+        }
+      }
+    }
+    return topk;
+  };
+
+  MqaSplitScratch split{};
+  split.buf = DevAlloc<float>(MqaSplitScratch::Elems());
+
+  // 1. Sparse WMMA (N=19, top_k=64 and 2048 with -1 padded entries).
+  for (int top_k : {64, 2048}) {
+    const int n_tok = 19;
+    const int pos0 = max_kv - n_tok;
+    std::vector<float> q(std::size_t(n_tok) * n_heads * head_dim);
+    for (auto& x : q) x = dist(rng);
+    auto topk = make_topk(n_tok, pos0, top_k);
+    auto* d_q = ToDev(q);
+    auto* d_topk = ToDev(topk);
+    auto* d_o = DevAlloc<float>(q.size());
+    assert(LaunchMqaAttention(d_q, d_kc, d_vc, d_topk, d_o, pos0, n_tok,
+                              n_heads, head_dim, top_k, scale, nullptr, false,
+                              &split, true));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto got = FromDev(d_o, q.size());
+    const auto ref = cpu_mqa(q, &topk, pos0, n_tok, top_k);
+    char label[64];
+    std::snprintf(label, sizeof(label), "MQA WMMA Sparse K=%d", top_k);
+    AssertErr(label, MaxAbsErr(got, ref), 2e-3f);
+    CHECK_HIP(hipFree(d_q));
+    CHECK_HIP(hipFree(d_topk));
+    CHECK_HIP(hipFree(d_o));
+  }
+
+  // 2. Dense causal WMMA (N=35, pos0=0 and pos0=64).
+  for (int pos0 : {0, 64}) {
+    const int n_tok = 35;
+    std::vector<float> q(std::size_t(n_tok) * n_heads * head_dim);
+    for (auto& x : q) x = dist(rng);
+    auto* d_q = ToDev(q);
+    auto* d_o = DevAlloc<float>(q.size());
+    assert(LaunchMqaAttention(d_q, d_kc, d_vc, nullptr, d_o, pos0, n_tok,
+                              n_heads, head_dim, 0, scale, nullptr, false,
+                              &split, true));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto got = FromDev(d_o, q.size());
+    const auto ref = cpu_mqa(q, nullptr, pos0, n_tok, 0);
+    char label[64];
+    std::snprintf(label, sizeof(label), "MQA WMMA Dense pos0=%d", pos0);
+    AssertErr(label, MaxAbsErr(got, ref), 2e-3f);
+    CHECK_HIP(hipFree(d_q));
+    CHECK_HIP(hipFree(d_o));
+  }
+
+  // 3. Split-KV decode/verify (N=1, 4, 7; top_k=512, 2048 w/ -1; dense pos0=512).
+  for (int n_tok : {1, 4, 7}) {
+    const int pos0 = max_kv - n_tok;
+    std::vector<float> q(std::size_t(n_tok) * n_heads * head_dim);
+    for (auto& x : q) x = dist(rng);
+    auto* d_q = ToDev(q);
+    auto* d_o = DevAlloc<float>(q.size());
+    for (int top_k : {512, 2048}) {
+      auto topk = make_topk(n_tok, pos0, top_k);
+      auto* d_topk = ToDev(topk);
+      assert(LaunchMqaAttention(d_q, d_kc, d_vc, d_topk, d_o, pos0, n_tok,
+                                n_heads, head_dim, top_k, scale, nullptr, false,
+                                &split, true));
+      CHECK_HIP(hipDeviceSynchronize());
+      const auto got = FromDev(d_o, q.size());
+      const auto ref = cpu_mqa(q, &topk, pos0, n_tok, top_k);
+      char label[64];
+      std::snprintf(label, sizeof(label), "MQA SplitKV N=%d K=%d", n_tok, top_k);
+      AssertErr(label, MaxAbsErr(got, ref), 1e-5f);
+      CHECK_HIP(hipFree(d_topk));
+    }
+    assert(LaunchMqaAttention(d_q, d_kc, d_vc, nullptr, d_o, 512, n_tok,
+                              n_heads, head_dim, 0, scale, nullptr, false,
+                              &split, true));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto got_d = FromDev(d_o, q.size());
+    const auto ref_d = cpu_mqa(q, nullptr, 512, n_tok, 0);
+    char label[64];
+    std::snprintf(label, sizeof(label), "MQA SplitKV Dense N=%d", n_tok);
+    AssertErr(label, MaxAbsErr(got_d, ref_d), 1e-5f);
+    CHECK_HIP(hipFree(d_q));
+    CHECK_HIP(hipFree(d_o));
+  }
+
+  CHECK_HIP(hipFree(split.buf));
+  CHECK_HIP(hipFree(d_kf));
+  CHECK_HIP(hipFree(d_vf));
+  CHECK_HIP(hipFree(d_kc));
+  CHECK_HIP(hipFree(d_vc));
+}
+
 }  // namespace
 
 int main() {
@@ -1238,9 +1592,11 @@ int main() {
   TestBf16Linear(blas, rng);
   TestSmallBatch67Extra(blas, rng);
   TestDenseQuantLinear(blas, rng);
+  TestDenseQuantWmmaX16(rng);
   TestGdp(rng);
   TestGdpChunkwiseParity(rng);
   TestIndexerAndMqa(rng);
+  TestMqaWmmaAndSplitKV(rng);
   TestScalarRadixTieBreak();
   TestParallelRadix(rng);
   TestQueryKeyTiles(rng);

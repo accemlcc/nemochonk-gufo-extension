@@ -114,6 +114,26 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
                        int out_dim, bool add_to_y, hipStream_t stream,
                        float relu_clamp = 0.0f);
 
+bool IsRdna3DenseWmmaAvailable();
+
+// Packs F32 activations x [n_tokens, in_dim] into 16x16 tiled FP16 layout
+// x16 [((n_tokens + 15) & ~15), in_dim] (zero-padded rows past n_tokens).
+bool LaunchPackF32ToX16(const float* x, std::uint16_t* x16, int n_tokens,
+                        int in_dim, hipStream_t stream);
+
+// Direct Q4SoA/Q8SoA -> RDNA 3.5 FP16 WMMA GEMM from pre-packed x16.
+// Requires in_dim % 64 == 0, w.kind != kBf16, and IsRdna3DenseWmmaAvailable().
+bool LaunchDenseLinearX16(DenseWeight w, const std::uint16_t* x16, float* y,
+                          int n_tokens, int in_dim, int out_dim, bool add_to_y,
+                          hipStream_t stream, float relu_clamp = 0.0f);
+
+// Fused Q4SoA/Q8SoA WMMA GEMM + ClampedReluSqr written directly into tiled
+// FP16 y_x16 [((n_tokens + 15) & ~15), out_dim] (requires out_dim % 16 == 0).
+bool LaunchDenseLinearX16Crelu2ToX16(DenseWeight w, const std::uint16_t* x16,
+                                     std::uint16_t* y_x16, int n_tokens,
+                                     int in_dim, int out_dim, float relu_clamp,
+                                     hipStream_t stream);
+
 // Fused multi-output BF16 GEMV for small-batch decode/verify (n_tokens <= 7):
 // reads x [n_tokens, in_dim] ONCE across up to 6 weight matrices in one launch!
 struct MultiBf16Proj {
@@ -297,6 +317,18 @@ bool LaunchIndexerTopK(const float* q_idx, const float* w_idx,
                        int idx_heads, int idx_dim, int top_k, int max_kv_len,
                        hipStream_t stream);
 
+struct MqaSplitScratch {
+  static constexpr int kMaxTokens = 8;
+  static constexpr int kMaxChunks = 32;
+  static constexpr int kHeads = 16;
+  static constexpr int kHeadDim = 256;
+  float* buf{nullptr};
+  static constexpr std::size_t Elems() noexcept {
+    return static_cast<std::size_t>(kMaxTokens) * kMaxChunks * kHeads *
+           (kHeadDim + 2);
+  }
+};
+
 // Multi-Query Attention (n_head=16, n_head_kv=1, head_dim=256, NoPE, scale=1/sqrt(head_dim)).
 // If topk_indices == nullptr: dense causal attention over [0 .. pos0 + t].
 // If topk_indices != nullptr: sparse attention over topk_indices[t, 0..top_k-1] (ignoring < 0).
@@ -304,7 +336,9 @@ bool LaunchMqaAttention(const float* q, const std::uint16_t* k_cache,
                         const std::uint16_t* v_cache,
                         const std::int32_t* topk_indices, float* out, int pos0,
                         int n_tokens, int n_heads, int head_dim, int top_k,
-                        float scale, hipStream_t stream, bool paired = false);
+                        float scale, hipStream_t stream, bool paired = false,
+                        MqaSplitScratch* split_scratch = nullptr,
+                        bool wmma_mqa = false);
 
 // ---------------- Latent MoE (512 MXFP4 experts, top-10) ----------------
 

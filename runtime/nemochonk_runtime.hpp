@@ -357,6 +357,10 @@ private:
                    const float* d_routed_norm, float* d_out, int n_tokens,
                    std::string* error);
 
+  bool RunDensePrefill(kernels::DenseWeight w, const float* x, float* y,
+                       int n_tokens, int in_dim, int out_dim, bool add_to_y,
+                       float relu_clamp = 0.0f);
+
   const Model& model_;
   std::uint32_t max_ctx_{0};
   hipStream_t stream_{nullptr};
@@ -410,6 +414,7 @@ private:
   ProfileBreakdown* prof_{nullptr};
   AttentionOptions attention_{};
   kernels::RadixScratch* radix_{nullptr};
+  kernels::MqaSplitScratch mqa_split_scratch_{};
   AttentionTrace* trace_{nullptr};
 };
 

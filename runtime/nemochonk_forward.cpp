@@ -226,6 +226,8 @@ std::unique_ptr<ForwardEngine> ForwardEngine::Create(
       !alloc_buf(&eng->d_idx_scores_,
                  static_cast<std::size_t>(kMaxIdxScoreBatch) * max_ctx) ||
       (attention.parallel_topk && !alloc_buf(&eng->radix_, kMaxIdxScoreBatch)) ||
+      !alloc_buf(&eng->mqa_split_scratch_.buf,
+                 kernels::MqaSplitScratch::Elems()) ||
       !alloc_buf(&eng->d_idx_topk_, N * cfg.indexer_top_k) ||
       !alloc_buf(&eng->d_ffn_mid_, N * max_ff) ||
       !alloc_buf(&eng->d_moe_logits_, N * cfg.n_expert) ||
@@ -323,6 +325,23 @@ std::unique_ptr<ForwardEngine> ForwardEngine::Create(
   return eng;
 }
 
+bool ForwardEngine::RunDensePrefill(kernels::DenseWeight w, const float* x,
+                                    float* y, int n_tokens, int in_dim,
+                                    int out_dim, bool add_to_y,
+                                    float relu_clamp) {
+  if (n_tokens > 8 && w.kind != kernels::DenseWeight::Kind::kBf16 &&
+      (in_dim & 63) == 0 && kernels::IsRdna3DenseWmmaAvailable()) {
+    return kernels::LaunchPackF32ToX16(x, d_bf16_tmp_, n_tokens, in_dim,
+                                       stream_) &&
+           kernels::LaunchDenseLinearX16(w, d_bf16_tmp_, y, n_tokens, in_dim,
+                                         out_dim, add_to_y, stream_,
+                                         relu_clamp);
+  }
+  return kernels::LaunchDenseLinear(hipblas_, w, x, y, d_bf16_tmp_,
+                                    d_w_bf16_scratch_, n_tokens, in_dim,
+                                    out_dim, add_to_y, stream_, relu_clamp);
+}
+
 bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
                                 std::uint16_t* k_cache, std::uint16_t* v_cache,
                                 std::uint16_t* idx_k_cache, float* d_out,
@@ -346,6 +365,26 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
     mp.w[3] = L.wq;     mp.y[3] = d_q_;     mp.out_dim[3] = q_dim;
     if (!kernels::LaunchDenseMultiLinear(mp, d_x_norm, n_tokens, D, stream_)) {
       if (error) *error = "nemochonk: MQA fused QKV+idxK failed";
+      return false;
+    }
+  } else if (n_tokens > 8 &&
+             L.wk.kind != kernels::DenseWeight::Kind::kBf16 &&
+             L.wv.kind != kernels::DenseWeight::Kind::kBf16 &&
+             L.idx_k.kind != kernels::DenseWeight::Kind::kBf16 &&
+             (cache_only || L.wq.kind != kernels::DenseWeight::Kind::kBf16) &&
+             (D & 63) == 0 && kernels::IsRdna3DenseWmmaAvailable()) {
+    if (!kernels::LaunchPackF32ToX16(d_x_norm, d_bf16_tmp_, n_tokens, D,
+                                     stream_) ||
+        (!cache_only &&
+         !kernels::LaunchDenseLinearX16(L.wq, d_bf16_tmp_, d_q_, n_tokens, D,
+                                        q_dim, false, stream_)) ||
+        !kernels::LaunchDenseLinearX16(L.wk, d_bf16_tmp_, d_k_, n_tokens, D,
+                                       kv_dim, false, stream_) ||
+        !kernels::LaunchDenseLinearX16(L.wv, d_bf16_tmp_, d_v_, n_tokens, D,
+                                       kv_dim, false, stream_) ||
+        !kernels::LaunchDenseLinearX16(L.idx_k, d_bf16_tmp_, d_idx_k_, n_tokens,
+                                       D, idx_d, false, stream_)) {
+      if (error) *error = "nemochonk: MQA X16 QKV projection failed";
       return false;
     }
   } else {
@@ -391,9 +430,8 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
     if (!kernels::LaunchLayerNorm(d_x_norm, L.idx_q_norm, L.idx_q_norm_b,
                                   d_idx_qnorm_, n_tokens, D, cfg.ln_eps,
                                   stream_) ||
-        !kernels::LaunchDenseLinear(hipblas_, L.idx_q_b, d_idx_qnorm_, d_idx_q_,
-                                    d_bf16_tmp_, d_w_bf16_scratch_, n_tokens, D,
-                                    idx_h * idx_d, false, stream_) ||
+        !RunDensePrefill(L.idx_q_b, d_idx_qnorm_, d_idx_q_, n_tokens, D,
+                         idx_h * idx_d, false) ||
         !kernels::LaunchF32Linear(hipblas_, L.idx_proj, d_x_norm, d_idx_w_,
                                   n_tokens, D, idx_h, false, stream_)) {
       if (error) *error = "nemochonk: Indexer Q/W projection failed";
@@ -430,14 +468,13 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
   if (!kernels::LaunchMqaAttention(d_q_, k_cache, v_cache, topk_ptr, d_ffn_mid_,
                                    pos0, n_tokens,
                                    static_cast<int>(cfg.n_head), kv_dim, top_k,
-                                   scale, stream_, paired)) {
+                                   scale, stream_, paired,
+                                   &mqa_split_scratch_, attention_.wmma_mqa)) {
     if (error) *error = "nemochonk: MQA attention failed";
     return false;
   }
   if (trace_) trace_->Record(AttentionTrace::Mark::kMqa, stream_);
-  if (!kernels::LaunchDenseLinear(hipblas_, L.wo, d_ffn_mid_, d_out,
-                                  d_bf16_tmp_, d_w_bf16_scratch_, n_tokens,
-                                  q_dim, D, false, stream_)) {
+  if (!RunDensePrefill(L.wo, d_ffn_mid_, d_out, n_tokens, q_dim, D, false)) {
     if (error) *error = "nemochonk: MQA Wo failed";
     return false;
   }
@@ -464,10 +501,8 @@ bool ForwardEngine::RunMoeBlock(const LayerWeights& L, const float* d_x_norm,
             d_moe_logits_, L.exp_probs_b, d_moe_ids_, d_moe_wts_, n_tokens, E, K,
             cfg.router_bias_on_logits, cfg.expert_weights_norm,
             cfg.expert_weights_scale, stream_) ||
-        !kernels::LaunchDenseLinear(hipblas_, L.ffn_latent_down, d_routed_norm,
-                                    d_moe_latent_, d_bf16_tmp_,
-                                    d_w_bf16_scratch_, n_tokens, D, Ldim, false,
-                                    stream_)) {
+        !RunDensePrefill(L.ffn_latent_down, d_routed_norm, d_moe_latent_,
+                         n_tokens, D, Ldim, false)) {
       if (error) *error = "nemochonk: MoE router or latent_down failed";
       return false;
     }
@@ -503,22 +538,43 @@ bool ForwardEngine::RunMoeBlock(const LayerWeights& L, const float* d_x_norm,
   {
     ScopedGpuTimer tm(prof_ ? &prof_->moe_router_shared_ms : nullptr, stream_);
     const bool fuse_act = (n_tokens <= 7);
-    if (!kernels::LaunchRmsNorm(d_moe_lat_out_, L.ffn_routed_norm, d_moe_lat_out_,
-                                n_tokens, Ldim, cfg.rms_eps, stream_) ||
-        !kernels::LaunchDenseLinear(hipblas_, L.ffn_latent_up, d_moe_lat_out_,
-                                    d_out, d_bf16_tmp_, d_w_bf16_scratch_,
-                                    n_tokens, Ldim, D, false, stream_) ||
-        !kernels::LaunchDenseLinear(hipblas_, L.ffn_up_shexp, d_x_norm,
-                                    d_ffn_mid_, d_bf16_tmp_, d_w_bf16_scratch_,
-                                    n_tokens, D, FF, false, stream_,
-                                    fuse_act ? cfg.relu_clamp : 0.0f) ||
-        (!fuse_act &&
-         !kernels::LaunchClampedReluSqr(d_ffn_mid_, d_ffn_mid_,
-                                        static_cast<std::size_t>(n_tokens) * FF,
-                                        cfg.relu_clamp, stream_)) ||
-        !kernels::LaunchDenseLinear(hipblas_, L.ffn_down_shexp, d_ffn_mid_,
-                                    d_out, d_bf16_tmp_, d_w_bf16_scratch_,
-                                    n_tokens, FF, D, true, stream_)) {
+    const bool use_x16_shexp =
+        (n_tokens > 8 &&
+         L.ffn_up_shexp.kind != kernels::DenseWeight::Kind::kBf16 &&
+         L.ffn_down_shexp.kind != kernels::DenseWeight::Kind::kBf16 &&
+         (D & 63) == 0 && (FF & 63) == 0 &&
+         kernels::IsRdna3DenseWmmaAvailable());
+    bool sh_ok =
+        kernels::LaunchRmsNorm(d_moe_lat_out_, L.ffn_routed_norm,
+                               d_moe_lat_out_, n_tokens, Ldim, cfg.rms_eps,
+                               stream_) &&
+        RunDensePrefill(L.ffn_latent_up, d_moe_lat_out_, d_out, n_tokens, Ldim,
+                        D, false);
+    if (sh_ok && use_x16_shexp) {
+      auto* mid_x16 = reinterpret_cast<std::uint16_t*>(d_ffn_mid_);
+      sh_ok =
+          kernels::LaunchPackF32ToX16(d_x_norm, d_bf16_tmp_, n_tokens, D,
+                                      stream_) &&
+          kernels::LaunchDenseLinearX16Crelu2ToX16(
+              L.ffn_up_shexp, d_bf16_tmp_, mid_x16, n_tokens, D, FF,
+              cfg.relu_clamp, stream_) &&
+          kernels::LaunchDenseLinearX16(L.ffn_down_shexp, mid_x16, d_out,
+                                        n_tokens, FF, D, true, stream_);
+    } else if (sh_ok) {
+      sh_ok =
+          kernels::LaunchDenseLinear(hipblas_, L.ffn_up_shexp, d_x_norm,
+                                     d_ffn_mid_, d_bf16_tmp_, d_w_bf16_scratch_,
+                                     n_tokens, D, FF, false, stream_,
+                                     fuse_act ? cfg.relu_clamp : 0.0f) &&
+          (fuse_act ||
+           kernels::LaunchClampedReluSqr(
+               d_ffn_mid_, d_ffn_mid_, static_cast<std::size_t>(n_tokens) * FF,
+               cfg.relu_clamp, stream_)) &&
+          kernels::LaunchDenseLinear(hipblas_, L.ffn_down_shexp, d_ffn_mid_,
+                                     d_out, d_bf16_tmp_, d_w_bf16_scratch_,
+                                     n_tokens, FF, D, true, stream_);
+    }
+    if (!sh_ok) {
       if (error) *error = "nemochonk: MoE routed_norm/shared expert failed";
       return false;
     }
@@ -666,7 +722,33 @@ bool ForwardEngine::RunChunk(SessionState* state,
               if (error) *error = "nemochonk: GDP fused projections failed";
               return false;
             }
-          } else {
+          } else if (N > 8 && L.wq.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.wk.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.wv.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.wg.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.ssm_alpha.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.ssm_beta.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   (D & 63) == 0 && kernels::IsRdna3DenseWmmaAvailable()) {
+          if (!kernels::LaunchPackF32ToX16(d_cur_, d_bf16_tmp_, N, D, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wq, d_bf16_tmp_, d_q_, N, D,
+                                             gdp_q, false, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wk, d_bf16_tmp_, d_k_, N, D,
+                                             gdp_k, false, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wv, d_bf16_tmp_, d_v_, N, D,
+                                             gdp_v, false, stream_) ||
+              !kernels::LaunchDenseLinearX16(
+                  L.ssm_alpha, d_bf16_tmp_, d_alpha_, N, D,
+                  static_cast<int>(cfg.ssm_n_group), false, stream_) ||
+              !kernels::LaunchDenseLinearX16(
+                  L.ssm_beta, d_bf16_tmp_, d_beta_, N, D,
+                  static_cast<int>(cfg.ssm_householder_count * cfg.ssm_n_group),
+                  false, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wg, d_bf16_tmp_, d_g_, N, D,
+                                             gdp_inner, false, stream_)) {
+            if (error) *error = "nemochonk: GDP X16 projections failed";
+            return false;
+          }
+        } else {
             kernels::MultiDenseProj mp_main{};
             mp_main.count = 4;
             mp_main.w[0] = L.wq; mp_main.y[0] = d_q_; mp_main.out_dim[0] = gdp_q;
@@ -684,6 +766,32 @@ bool ForwardEngine::RunChunk(SessionState* state,
               if (error) *error = "nemochonk: GDP split fused projections failed";
               return false;
             }
+          }
+        } else if (N > 8 && L.wq.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.wk.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.wv.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.wg.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.ssm_alpha.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   L.ssm_beta.kind != kernels::DenseWeight::Kind::kBf16 &&
+                   (D & 63) == 0 && kernels::IsRdna3DenseWmmaAvailable()) {
+          if (!kernels::LaunchPackF32ToX16(d_cur_, d_bf16_tmp_, N, D, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wq, d_bf16_tmp_, d_q_, N, D,
+                                             gdp_q, false, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wk, d_bf16_tmp_, d_k_, N, D,
+                                             gdp_k, false, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wv, d_bf16_tmp_, d_v_, N, D,
+                                             gdp_v, false, stream_) ||
+              !kernels::LaunchDenseLinearX16(
+                  L.ssm_alpha, d_bf16_tmp_, d_alpha_, N, D,
+                  static_cast<int>(cfg.ssm_n_group), false, stream_) ||
+              !kernels::LaunchDenseLinearX16(
+                  L.ssm_beta, d_bf16_tmp_, d_beta_, N, D,
+                  static_cast<int>(cfg.ssm_householder_count * cfg.ssm_n_group),
+                  false, stream_) ||
+              !kernels::LaunchDenseLinearX16(L.wg, d_bf16_tmp_, d_g_, N, D,
+                                             gdp_inner, false, stream_)) {
+            if (error) *error = "nemochonk: GDP X16 projections failed";
+            return false;
           }
         } else {
           if (!kernels::LaunchDenseLinear(hipblas_, L.wq, d_cur_, d_q_,
@@ -738,9 +846,7 @@ bool ForwardEngine::RunChunk(SessionState* state,
       }
       {
         ScopedGpuTimer tm(prof_ ? &prof_->gdp_gemm_ms : nullptr, stream_);
-        if (!kernels::LaunchDenseLinear(hipblas_, L.wo, d_gdp_out_, d_upd_,
-                                        d_bf16_tmp_, d_w_bf16_scratch_, N,
-                                        gdp_inner, D, false, stream_)) {
+        if (!RunDensePrefill(L.wo, d_gdp_out_, d_upd_, N, gdp_inner, D, false)) {
           if (error) *error = "nemochonk: GDP wo failed";
           return false;
         }
@@ -778,17 +884,36 @@ bool ForwardEngine::RunChunk(SessionState* state,
       ScopedGpuTimer tm(prof_ ? &prof_->dense_ffn_ms : nullptr, stream_);
       const int n_ff = static_cast<int>(cfg.n_ff[il]);
       const bool fuse_act = (N <= 7);
-      if (!kernels::LaunchDenseLinear(hipblas_, L.ffn_up, d_cur_, d_ffn_mid_,
-                                      d_bf16_tmp_, d_w_bf16_scratch_, N, D,
-                                      n_ff, false, stream_,
-                                      fuse_act ? cfg.relu_clamp : 0.0f) ||
-          (!fuse_act &&
-           !kernels::LaunchClampedReluSqr(
-               d_ffn_mid_, d_ffn_mid_, static_cast<std::size_t>(N) * n_ff,
-               cfg.relu_clamp, stream_)) ||
-          !kernels::LaunchDenseLinear(hipblas_, L.ffn_down, d_ffn_mid_, d_upd_,
-                                      d_bf16_tmp_, d_w_bf16_scratch_, N, n_ff,
-                                      D, false, stream_)) {
+      const bool use_x16_ffn =
+          (N > 8 && L.ffn_up.kind != kernels::DenseWeight::Kind::kBf16 &&
+           L.ffn_down.kind != kernels::DenseWeight::Kind::kBf16 &&
+           (D & 63) == 0 && (n_ff & 63) == 0 &&
+           kernels::IsRdna3DenseWmmaAvailable());
+      bool ffn_ok = false;
+      if (use_x16_ffn) {
+        auto* mid_x16 = reinterpret_cast<std::uint16_t*>(d_ffn_mid_);
+        ffn_ok =
+            kernels::LaunchPackF32ToX16(d_cur_, d_bf16_tmp_, N, D, stream_) &&
+            kernels::LaunchDenseLinearX16Crelu2ToX16(
+                L.ffn_up, d_bf16_tmp_, mid_x16, N, D, n_ff, cfg.relu_clamp,
+                stream_) &&
+            kernels::LaunchDenseLinearX16(L.ffn_down, mid_x16, d_upd_, N, n_ff,
+                                          D, false, stream_);
+      } else {
+        ffn_ok =
+            kernels::LaunchDenseLinear(hipblas_, L.ffn_up, d_cur_, d_ffn_mid_,
+                                       d_bf16_tmp_, d_w_bf16_scratch_, N, D,
+                                       n_ff, false, stream_,
+                                       fuse_act ? cfg.relu_clamp : 0.0f) &&
+            (fuse_act ||
+             kernels::LaunchClampedReluSqr(
+                 d_ffn_mid_, d_ffn_mid_, static_cast<std::size_t>(N) * n_ff,
+                 cfg.relu_clamp, stream_)) &&
+            kernels::LaunchDenseLinear(hipblas_, L.ffn_down, d_ffn_mid_, d_upd_,
+                                       d_bf16_tmp_, d_w_bf16_scratch_, N, n_ff,
+                                       D, false, stream_);
+      }
+      if (!ffn_ok) {
         if (error) *error = "nemochonk: dense FFN failed";
         return false;
       }
@@ -986,9 +1111,7 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
   if (!kernels::LaunchMtpConcatNorms(d_cur_, L.enorm, d_h_in, L.hnorm,
                                      d_mtp_concat_, N, D, cfg.rms_eps,
                                      stream_) ||
-      !kernels::LaunchDenseLinear(hipblas_, L.eh_proj, d_mtp_concat_, d_mtp_x_,
-                                  d_bf16_tmp_, d_w_bf16_scratch_, N, 2 * D, D,
-                                  false, stream_) ||
+      !RunDensePrefill(L.eh_proj, d_mtp_concat_, d_mtp_x_, N, 2 * D, D, false) ||
       !kernels::LaunchRmsNorm(d_mtp_x_, L.attn_norm, d_cur_, N, D, cfg.rms_eps,
                               stream_) ||
       !RunMqaBlock(L, d_cur_, state->mtp_k_cache, state->mtp_v_cache,

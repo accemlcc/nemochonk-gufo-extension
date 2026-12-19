@@ -82,7 +82,11 @@ std::vector<std::uint8_t> CompatibilityIdentity(
      << "payload_layout=nemochonk-rocm-v1-f16-mqa-idx-f32-gdp\n"
      << "context_tokens=" << max_context << '\n';
   // Changed reduction order or equal-score selection can affect saved state.
-  if (attention != "baseline") id << "attention_v2=" << attention << '\n';
+  if (attention == "all" || attention == "wmma") {
+    id << "attention_v3=" << attention << '\n';
+  } else if (attention != "baseline") {
+    id << "attention_v2=" << attention << '\n';
+  }
   if (dense_quant != DenseQuantMode::kBf16) {
     id << "dense_quant=" << DenseQuantName(dense_quant) << '\n';
   }
@@ -991,7 +995,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
     attention_name = *val;
   const auto attention = ParseAttention(attention_name);
   if (!attention) {
-    set_error("--nemochonk-attention must be baseline, topk, tiled, paired, or all");
+    set_error("--nemochonk-attention must be baseline, topk, tiled, paired, wmma, or all");
     return nullptr;
   }
 

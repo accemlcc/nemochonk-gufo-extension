@@ -101,7 +101,7 @@
       "providers": [
         "nemochonk"
       ],
-      "help": "Attention implementation: baseline (default), or experimental topk, tiled, paired, all"
+      "help": "Attention implementation: baseline (default), or experimental topk, tiled, paired, wmma, all"
     }
   ],
   "targets": {

@@ -2413,6 +2413,388 @@ private:
   std::map<Key, std::unique_ptr<Plan>> plans_;
 };
 
+// ---------------- Direct Q4_0 / Q8_0 -> RDNA 3.5 FP16 WMMA GEMM ----------------
+using F16x16 = __attribute__((ext_vector_type(16))) _Float16;
+
+__device__ __forceinline__ Floatx8 WmmaF16(F16x16 a, F16x16 b, Floatx8 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+     defined(__gfx1152__) || defined(__gfx1153__))
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+  (void)a;
+  (void)b;
+  return c;
+#endif
+}
+
+__device__ __forceinline__ F16x16 LoadF16x16(const _Float16* ptr) {
+  F16x16 v;
+  const uint4 lo = *reinterpret_cast<const uint4*>(ptr);
+  const uint4 hi = *reinterpret_cast<const uint4*>(ptr + 8);
+  std::memcpy(&v, &lo, 16);
+  std::memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16);
+  return v;
+}
+
+__host__ __device__ __forceinline__ std::size_t X16At(std::uint32_t t,
+                                                      std::uint32_t c,
+                                                      std::uint32_t cols) {
+  return (static_cast<std::size_t>(t >> 4) * 16u * cols) +
+         (static_cast<std::size_t>(c >> 4) * 256u) +
+         (static_cast<std::size_t>(t & 15u) * 16u) + (c & 15u);
+}
+
+__device__ __forceinline__ void Q8Dequant4ToF16(std::uint32_t q4, __half2 d2,
+                                                std::uint32_t& lo,
+                                                std::uint32_t& hi) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  const __half2 bias =
+      __halves2half2(__float2half(-1152.0f), __float2half(-1152.0f));
+  const std::uint32_t ux = q4 ^ 0x80808080u;
+  const std::uint32_t h0 =
+      __builtin_amdgcn_perm(0x64006400u, ux, 0x05010500u);
+  const std::uint32_t h1 =
+      __builtin_amdgcn_perm(0x64006400u, ux, 0x05030502u);
+  __half2 p0, p1;
+  std::memcpy(&p0, &h0, 4);
+  std::memcpy(&p1, &h1, 4);
+  p0 = __hmul2(__hadd2(p0, bias), d2);
+  p1 = __hmul2(__hadd2(p1, bias), d2);
+  std::memcpy(&lo, &p0, 4);
+  std::memcpy(&hi, &p1, 4);
+#else
+  (void)q4;
+  (void)d2;
+  lo = 0u;
+  hi = 0u;
+#endif
+}
+
+__device__ __forceinline__ void Q4Dequant4ToF16(std::uint32_t nib4, __half2 d2,
+                                                std::uint32_t& lo,
+                                                std::uint32_t& hi) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  const __half2 bias =
+      __halves2half2(__float2half(-1032.0f), __float2half(-1032.0f));
+  const std::uint32_t h0 =
+      __builtin_amdgcn_perm(0x64006400u, nib4, 0x05010500u);
+  const std::uint32_t h1 =
+      __builtin_amdgcn_perm(0x64006400u, nib4, 0x05030502u);
+  __half2 p0, p1;
+  std::memcpy(&p0, &h0, 4);
+  std::memcpy(&p1, &h1, 4);
+  p0 = __hmul2(__hadd2(p0, bias), d2);
+  p1 = __hmul2(__hadd2(p1, bias), d2);
+  std::memcpy(&lo, &p0, 4);
+  std::memcpy(&hi, &p1, 4);
+#else
+  (void)nib4;
+  (void)d2;
+  lo = 0u;
+  hi = 0u;
+#endif
+}
+
+__global__ void PackF32ToX16Vec8Kernel(const float* __restrict__ x,
+                                       _Float16* __restrict__ x16,
+                                       int n_tokens, int in_dim) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::uint32_t per = static_cast<std::uint32_t>(in_dim >> 3);
+  const std::uint32_t t = static_cast<std::uint32_t>(idx / per);
+  const std::uint32_t n16 = static_cast<std::uint32_t>((n_tokens + 15) & ~15);
+  if (t >= n16) return;
+  const std::uint32_t c = static_cast<std::uint32_t>(idx % per) << 3;
+  _Float16 h[8] = {};
+  if (t < static_cast<std::uint32_t>(n_tokens)) {
+    const auto* src = reinterpret_cast<const float4*>(
+        x + static_cast<std::size_t>(t) * in_dim + c);
+    const float4 a = src[0];
+    const float4 b = src[1];
+    h[0] = static_cast<_Float16>(a.x);
+    h[1] = static_cast<_Float16>(a.y);
+    h[2] = static_cast<_Float16>(a.z);
+    h[3] = static_cast<_Float16>(a.w);
+    h[4] = static_cast<_Float16>(b.x);
+    h[5] = static_cast<_Float16>(b.y);
+    h[6] = static_cast<_Float16>(b.z);
+    h[7] = static_cast<_Float16>(b.w);
+  }
+  uint4 packed;
+  std::memcpy(&packed, h, 16);
+  *reinterpret_cast<uint4*>(
+      x16 + X16At(t, c, static_cast<std::uint32_t>(in_dim))) = packed;
+}
+
+__global__ void PackF32ToX16ScalarKernel(const float* __restrict__ x,
+                                         _Float16* __restrict__ x16,
+                                         int n_tokens, int in_dim) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::uint32_t ucols = static_cast<std::uint32_t>(in_dim);
+  const std::uint32_t t = static_cast<std::uint32_t>(idx / ucols);
+  const std::uint32_t n16 = static_cast<std::uint32_t>((n_tokens + 15) & ~15);
+  if (t >= n16) return;
+  const std::uint32_t c = static_cast<std::uint32_t>(idx % ucols);
+  const float v = (t < static_cast<std::uint32_t>(n_tokens))
+                      ? x[static_cast<std::size_t>(t) * ucols + c]
+                      : 0.0f;
+  x16[X16At(t, c, ucols)] = static_cast<_Float16>(v);
+}
+
+template <bool kIsQ4, int kRN, bool kOutCrelu2X16>
+__launch_bounds__(256) __global__
+    void DenseQuantWmmaGemmKernel(const void* __restrict__ qs_void,
+                                   const std::uint16_t* __restrict__ scales,
+                                   const _Float16* __restrict__ x16,
+                                   void* __restrict__ y_void, int n_tokens,
+                                   int in_dim, int out_dim, bool add_to_y,
+                                   float relu_clamp) {
+  constexpr int kBM = 64;
+  constexpr int kBN = 64 * kRN;
+  constexpr int kBK = 64;
+  constexpr int kRowLds = kBK + 8;  // 72 halves (144 B), bank-conflict free
+
+  __shared__ alignas(16) _Float16 lds2[2][kBM * kRowLds];
+
+  std::uint32_t bx = blockIdx.x;
+  std::uint32_t bz = blockIdx.z;
+  if (gridDim.z > 1u && gridDim.x > 8u) {
+    constexpr std::uint32_t kGM = 8u;
+    const std::uint32_t lin = bz * gridDim.x + bx;
+    const std::uint32_t group_sz = kGM * gridDim.z;
+    const std::uint32_t grp = lin / group_sz;
+    const std::uint32_t r_grp = grp * kGM;
+    const std::uint32_t gm =
+        (gridDim.x - r_grp < kGM) ? (gridDim.x - r_grp) : kGM;
+    const std::uint32_t rem = lin - grp * group_sz;
+    bx = r_grp + rem % gm;
+    bz = rem / gm;
+  }
+
+  const int row0 = static_cast<int>(bx) * kBM;
+  const int c0 = static_cast<int>(bz) * kBN;
+  if (row0 >= out_dim) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int l16 = lane & 15;
+  const int half = lane >> 4;
+  const int wr = wave >> 2;
+  const int wc = wave & 3;
+
+  const int r_loc = tid >> 2;
+  const int sub16 = tid & 3;
+  const int w_row = min(row0 + r_loc, out_dim - 1);
+  const int n_blocks = in_dim >> 5;
+  const int blk_off = sub16 >> 1;
+  const std::size_t row_blk_base = static_cast<std::size_t>(w_row) * n_blocks;
+  const auto* qs_q4 = static_cast<const std::uint8_t*>(qs_void);
+  const auto* qs_q8 = static_cast<const std::int8_t*>(qs_void);
+
+  auto fetch = [&](int k0, uint4& rq, std::uint16_t& rsc) {
+    const std::size_t blk = row_blk_base + static_cast<std::size_t>((k0 >> 5) + blk_off);
+    rsc = scales[blk];
+    if constexpr (kIsQ4) {
+      rq = *reinterpret_cast<const uint4*>(qs_q4 + blk * 16u);
+    } else {
+      rq = *reinterpret_cast<const uint4*>(qs_q8 + blk * 32u + (sub16 & 1) * 16);
+    }
+  };
+
+  auto decode_store = [&](int buf, uint4 rq, std::uint16_t rsc) {
+    __half sc_h;
+    std::memcpy(&sc_h, &rsc, 2);
+    const __half2 d2 = __half2half2(sc_h);
+    const std::uint32_t words[4] = {rq.x, rq.y, rq.z, rq.w};
+    std::uint32_t p[8];
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+      if constexpr (kIsQ4) {
+        const std::uint32_t sh = static_cast<std::uint32_t>(sub16 & 1) << 2;
+        const std::uint32_t nib4 = (words[wi] >> sh) & 0x0F0F0F0Fu;
+        Q4Dequant4ToF16(nib4, d2, p[wi * 2], p[wi * 2 + 1]);
+      } else {
+        Q8Dequant4ToF16(words[wi], d2, p[wi * 2], p[wi * 2 + 1]);
+      }
+    }
+    _Float16* dst = lds2[buf] + r_loc * kRowLds + sub16 * 16;
+    *reinterpret_cast<uint4*>(dst) = make_uint4(p[0], p[1], p[2], p[3]);
+    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p[4], p[5], p[6], p[7]);
+  };
+
+  const _Float16* xb[kRN];
+  bool live[kRN];
+  const std::uint32_t ucols = static_cast<std::uint32_t>(in_dim);
+#pragma unroll
+  for (int j = 0; j < kRN; ++j) {
+    const int t0 = c0 + (wc * kRN + j) * 16;
+    live[j] = (t0 < n_tokens);
+    xb[j] = x16 + X16At(static_cast<std::uint32_t>(live[j] ? t0 : c0), 0u, ucols);
+  }
+
+  Floatx8 acc[2][kRN];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < kRN; ++j) {
+      acc[i][j] = Floatx8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+  }
+
+  uint4 rq{};
+  std::uint16_t rsc = 0;
+  fetch(0, rq, rsc);
+  decode_store(0, rq, rsc);
+  __syncthreads();
+
+  int cur = 0;
+  for (int k0 = 0; k0 < in_dim; k0 += kBK) {
+    const int k_next = k0 + kBK;
+    if (k_next < in_dim) fetch(k_next, rq, rsc);
+
+    const std::size_t g_base = static_cast<std::size_t>(k0 >> 4) * 256u;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const F16x16 a0 = LoadF16x16(
+          lds2[cur] + ((wr * 2 + 0) * 16 + l16) * kRowLds + g * 16);
+      const F16x16 a1 = LoadF16x16(
+          lds2[cur] + ((wr * 2 + 1) * 16 + l16) * kRowLds + g * 16);
+      const std::size_t g_off = g_base + static_cast<std::size_t>(g) * 256u;
+#pragma unroll
+      for (int j = 0; j < kRN; ++j) {
+        if (live[j]) {
+          const F16x16 bj = LoadF16x16(xb[j] + g_off + l16 * 16);
+          acc[0][j] = WmmaF16(a0, bj, acc[0][j]);
+          acc[1][j] = WmmaF16(a1, bj, acc[1][j]);
+        }
+      }
+    }
+
+    if (k_next < in_dim) {
+      decode_store(cur ^ 1, rq, rsc);
+      __syncthreads();
+      cur ^= 1;
+    }
+  }
+
+  __syncthreads();
+  if constexpr (!kOutCrelu2X16) {
+    auto* y = static_cast<float*>(y_void);
+    auto* epi = reinterpret_cast<float(*)[17]>(
+        reinterpret_cast<char*>(lds2) + wave * 16 * 17 * sizeof(float));
+#pragma unroll
+    for (int j = 0; j < kRN; ++j) {
+      const int t_tile = c0 + (wc * kRN + j) * 16;
+      if (t_tile >= n_tokens) continue;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int r0 = row0 + (wr * 2 + i) * 16;
+        if (r0 >= out_dim) continue;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          float val = acc[i][j][e];
+          if (relu_clamp > 0.0f) val = ClampedReluSqrDevice(val, relu_clamp);
+          epi[l16][2 * e + half] = val;
+        }
+        __builtin_amdgcn_wave_barrier();
+        const int dr = l16;
+        if (r0 + dr < out_dim) {
+#pragma unroll
+          for (int tk = 0; tk < 16; tk += 2) {
+            const int t = t_tile + tk + half;
+            if (t < n_tokens) {
+              float* dst =
+                  y + static_cast<std::size_t>(t) * out_dim + r0 + dr;
+              const float v = epi[tk + half][dr];
+              *dst = add_to_y ? (*dst + v) : v;
+            }
+          }
+        }
+        __builtin_amdgcn_wave_barrier();
+      }
+    }
+  } else {
+    auto* y_x16 = static_cast<_Float16*>(y_void);
+    auto* hepi = reinterpret_cast<_Float16(*)[18]>(
+        reinterpret_cast<char*>(lds2) + wave * 16 * 18 * sizeof(_Float16));
+    const int n16 = (n_tokens + 15) & ~15;
+    const std::uint32_t uout = static_cast<std::uint32_t>(out_dim);
+#pragma unroll
+    for (int j = 0; j < kRN; ++j) {
+      const int t_tile = c0 + (wc * kRN + j) * 16;
+      if (t_tile >= n16) continue;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int r0 = row0 + (wr * 2 + i) * 16;
+        if (r0 >= out_dim) continue;
+        const int t = t_tile + l16;
+        if (t < n_tokens) {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            hepi[l16][2 * e + half] = static_cast<_Float16>(
+                ClampedReluSqrDevice(acc[i][j][e], relu_clamp));
+          }
+        } else {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            hepi[l16][2 * e + half] = static_cast<_Float16>(0.0f);
+          }
+        }
+        __builtin_amdgcn_wave_barrier();
+        const int tk = lane >> 1;
+        const int c_off = (lane & 1) * 8;
+        uint4 packed;
+        std::memcpy(&packed, &hepi[tk][c_off], 16);
+        *reinterpret_cast<uint4*>(
+            y_x16 +
+            X16At(static_cast<std::uint32_t>(t_tile),
+                  static_cast<std::uint32_t>(r0), uout) +
+            static_cast<std::size_t>(lane) * 8u) = packed;
+        __builtin_amdgcn_wave_barrier();
+      }
+    }
+  }
+}
+
+int PickDenseWmmaRN(int n_tokens, int out_dim) {
+  const int gx = (out_dim + 63) / 64;
+  const int gz4 = (n_tokens + 255) / 256;
+  if (n_tokens > 128 && gx * gz4 >= 40) return 4;
+  const int gz2 = (n_tokens + 127) / 128;
+  if (n_tokens > 64 && gx * gz2 >= 40) return 2;
+  return 1;
+}
+
+template <bool kIsQ4, bool kOutCrelu2X16>
+bool LaunchDenseWmmaDispatch(const void* qs, const std::uint16_t* scales,
+                             const std::uint16_t* x16_u16, void* y_void,
+                             int n_tokens, int in_dim, int out_dim,
+                             bool add_to_y, float relu_clamp,
+                             hipStream_t stream) {
+  const int rn = PickDenseWmmaRN(n_tokens, out_dim);
+  const int gx = (out_dim + 63) / 64;
+  const int gz = (n_tokens + 64 * rn - 1) / (64 * rn);
+  const auto* x16 = reinterpret_cast<const _Float16*>(x16_u16);
+  if (rn == 4) {
+    hipLaunchKernelGGL((DenseQuantWmmaGemmKernel<kIsQ4, 4, kOutCrelu2X16>),
+                       dim3(gx, 1, gz), dim3(256), 0, stream, qs, scales, x16,
+                       y_void, n_tokens, in_dim, out_dim, add_to_y, relu_clamp);
+  } else if (rn == 2) {
+    hipLaunchKernelGGL((DenseQuantWmmaGemmKernel<kIsQ4, 2, kOutCrelu2X16>),
+                       dim3(gx, 1, gz), dim3(256), 0, stream, qs, scales, x16,
+                       y_void, n_tokens, in_dim, out_dim, add_to_y, relu_clamp);
+  } else {
+    hipLaunchKernelGGL((DenseQuantWmmaGemmKernel<kIsQ4, 1, kOutCrelu2X16>),
+                       dim3(gx, 1, gz), dim3(256), 0, stream, qs, scales, x16,
+                       y_void, n_tokens, in_dim, out_dim, add_to_y, relu_clamp);
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
 }  // namespace
 
 bool LaunchF32ToBf16(const float* src, std::uint16_t* dst, std::size_t n,
@@ -2562,6 +2944,69 @@ bool LaunchDenseMultiLinear(const MultiDenseProj& proj, const float* x,
   return hipGetLastError() == hipSuccess;
 }
 
+bool IsRdna3DenseWmmaAvailable() { return IsRdna3Device(); }
+
+bool LaunchPackF32ToX16(const float* x, std::uint16_t* x16, int n_tokens,
+                        int in_dim, hipStream_t stream) {
+  if (n_tokens <= 0 || in_dim <= 0) return true;
+  const int n16 = (n_tokens + 15) & ~15;
+  auto* dst = reinterpret_cast<_Float16*>(x16);
+  if ((in_dim & 7) == 0 && (reinterpret_cast<std::uintptr_t>(x) & 15) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(x16) & 15) == 0) {
+    const std::size_t vecs =
+        static_cast<std::size_t>(n16) * static_cast<std::size_t>(in_dim >> 3);
+    const std::size_t blocks = (vecs + 255u) / 256u;
+    hipLaunchKernelGGL(PackF32ToX16Vec8Kernel,
+                       dim3(static_cast<unsigned>(blocks)), dim3(256), 0,
+                       stream, x, dst, n_tokens, in_dim);
+    return hipGetLastError() == hipSuccess;
+  }
+  const std::size_t total =
+      static_cast<std::size_t>(n16) * static_cast<std::size_t>(in_dim);
+  const std::size_t blocks = (total + 255u) / 256u;
+  hipLaunchKernelGGL(PackF32ToX16ScalarKernel,
+                     dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,
+                     x, dst, n_tokens, in_dim);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool LaunchDenseLinearX16(DenseWeight w, const std::uint16_t* x16, float* y,
+                          int n_tokens, int in_dim, int out_dim, bool add_to_y,
+                          hipStream_t stream, float relu_clamp) {
+  if (n_tokens <= 0 || out_dim <= 0) return true;
+  if (w.kind == DenseWeight::Kind::kBf16 || (in_dim & 63) != 0 ||
+      !IsRdna3Device()) {
+    return false;
+  }
+  if (w.kind == DenseWeight::Kind::kQ4SoA) {
+    return LaunchDenseWmmaDispatch<true, false>(
+        w.q4.qs, w.q4.scales, x16, y, n_tokens, in_dim, out_dim, add_to_y,
+        relu_clamp, stream);
+  }
+  return LaunchDenseWmmaDispatch<false, false>(
+      w.q8.qs, w.q8.scales, x16, y, n_tokens, in_dim, out_dim, add_to_y,
+      relu_clamp, stream);
+}
+
+bool LaunchDenseLinearX16Crelu2ToX16(DenseWeight w, const std::uint16_t* x16,
+                                     std::uint16_t* y_x16, int n_tokens,
+                                     int in_dim, int out_dim, float relu_clamp,
+                                     hipStream_t stream) {
+  if (n_tokens <= 0 || out_dim <= 0) return true;
+  if (w.kind == DenseWeight::Kind::kBf16 || (in_dim & 63) != 0 ||
+      (out_dim & 15) != 0 || !IsRdna3Device()) {
+    return false;
+  }
+  if (w.kind == DenseWeight::Kind::kQ4SoA) {
+    return LaunchDenseWmmaDispatch<true, true>(
+        w.q4.qs, w.q4.scales, x16, y_x16, n_tokens, in_dim, out_dim, false,
+        relu_clamp, stream);
+  }
+  return LaunchDenseWmmaDispatch<false, true>(
+      w.q8.qs, w.q8.scales, x16, y_x16, n_tokens, in_dim, out_dim, false,
+      relu_clamp, stream);
+}
+
 bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
                        float* y, std::uint16_t* x_bf16_scratch,
                        std::uint16_t* w_bf16_scratch, int n_tokens, int in_dim,
@@ -2574,6 +3019,12 @@ bool LaunchDenseLinear(void* hipblas_handle, DenseWeight w, const float* x,
                             relu_clamp);
   }
   if ((in_dim & 31) != 0) return false;
+  if (n_tokens > 8 && (n_tokens & 15) == 0 && (in_dim & 63) == 0 &&
+      x_bf16_scratch != nullptr && IsRdna3Device()) {
+    return LaunchPackF32ToX16(x, x_bf16_scratch, n_tokens, in_dim, stream) &&
+           LaunchDenseLinearX16(w, x_bf16_scratch, y, n_tokens, in_dim, out_dim,
+                                add_to_y, stream, relu_clamp);
+  }
   if (n_tokens > 8 && hipblas_handle != nullptr && x_bf16_scratch != nullptr &&
       w_bf16_scratch != nullptr) {
     const bool ok = (w.kind == DenseWeight::Kind::kQ8SoA)
