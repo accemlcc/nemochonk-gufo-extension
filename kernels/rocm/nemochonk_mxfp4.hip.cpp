@@ -2349,8 +2349,8 @@ __launch_bounds__(128, 4) __global__
   }
 }
 
-// Native RDNA 3.5 FP16 WMMA Grouped MXFP4 MoE Down + atomicAdd weighted sum.
-// Features: BN=32, b0+=4, ~13.4 KiB LDS (4 WGs/CU), software-pipelined b0+4 weight
+// Native RDNA 3.5 FP16 WMMA Grouped MXFP4 MoE Down -> deterministic per-pair staging.
+// Features: BN=32, b0+=4, ~13.3 KiB LDS (4 WGs/CU), software-pipelined b0+4 weight
 // prefetch, packed permute+__hmul2 MXFP4->FP16 decode (0-ULP for sc_byte <= 133).
 // Grid: (ceil(d_latent / 64), n_experts), Block: 128 (4 waves).
 __launch_bounds__(128, 4) __global__
@@ -2360,8 +2360,7 @@ __launch_bounds__(128, 4) __global__
         const std::uint8_t* __restrict__ sc_all,
         const std::int32_t* __restrict__ offsets,
         const std::int32_t* __restrict__ sorted_pairs,
-        const float* __restrict__ topk_weights, float* __restrict__ latent_out,
-        int top_k, int d_latent, int n_ff_exp) {
+        float* __restrict__ down_tmp, int d_latent, int n_ff_exp) {
   const int expert = static_cast<int>(blockIdx.y);
   const int start = offsets[expert];
   const int end = offsets[expert + 1];
@@ -2387,8 +2386,6 @@ __launch_bounds__(128, 4) __global__
   __shared__ alignas(16) uint4 sQs[64][4];
   __shared__ std::uint8_t sSc[64][4];
   __shared__ int sPair[32];
-  __shared__ int sTok[32];
-  __shared__ float sWt[32];
 
   const int bi = tid & 3;
   const int r_lo = tid >> 2;
@@ -2404,14 +2401,9 @@ __launch_bounds__(128, 4) __global__
     const bool has_hi = (count > 16);
     if (tid < 32) {
       if (tid < count) {
-        const int p = sorted_pairs[base + tid];
-        sPair[tid] = p;
-        sTok[tid] = p / top_k;
-        sWt[tid] = topk_weights[p];
+        sPair[tid] = sorted_pairs[base + tid];
       } else {
         sPair[tid] = -1;
-        sTok[tid] = -1;
-        sWt[tid] = 0.0f;
       }
     }
     __syncthreads();
@@ -2482,16 +2474,14 @@ __launch_bounds__(128, 4) __global__
       for (int r = 0; r < 8; ++r) {
         const int ti0 = 2 * r + half;
         if (ti0 < count) {
-          atomicAdd(
-              &latent_out[static_cast<std::size_t>(sTok[ti0]) * d_latent + row],
-              sWt[ti0] * acc0[r]);
+          down_tmp[static_cast<std::size_t>(sPair[ti0]) * d_latent + row] =
+              acc0[r];
         }
         if (has_hi) {
           const int ti1 = 16 + ti0;
           if (ti1 < count) {
-            atomicAdd(
-                &latent_out[static_cast<std::size_t>(sTok[ti1]) * d_latent + row],
-                sWt[ti1] * acc1[r]);
+            down_tmp[static_cast<std::size_t>(sPair[ti1]) * d_latent + row] =
+                acc1[r];
           }
         }
       }
@@ -3946,12 +3936,6 @@ bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
                      stream) != hipSuccess) {
     return false;
   }
-  if (hipMemsetAsync(latent_out, 0,
-                     static_cast<std::size_t>(n_tokens) * d_latent *
-                         sizeof(float),
-                     stream) != hipSuccess) {
-    return false;
-  }
   const int p_blocks = (total_pairs + 255) / 256;
   hipLaunchKernelGGL(MoeCountExpertsKernel, dim3(p_blocks), dim3(256), 0,
                      stream, topk_ids, scratch.expert_counts, total_pairs,
@@ -3966,7 +3950,7 @@ bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
   if (hipGetLastError() != hipSuccess) return false;
 
   if (IsRdna3Device() && (d_latent & 127) == 0 && (n_ff_exp & 127) == 0 &&
-      scratch.latent_bf16 != nullptr) {
+      scratch.latent_bf16 != nullptr && scratch.down_tmp != nullptr) {
     if (!LaunchF32ToF16(latent, scratch.latent_bf16,
                         static_cast<std::size_t>(n_tokens) * d_latent,
                         stream)) {
@@ -3985,8 +3969,20 @@ bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
     hipLaunchKernelGGL(Mxfp4MoeGroupedWmmaDownF16Kernel, down_grid, dim3(128),
                        0, stream, mid_f16, down_exps.qs, down_exps.scales,
                        scratch.expert_offsets, scratch.sorted_pair_idx,
-                       topk_weights, latent_out, top_k, d_latent, n_ff_exp);
+                       scratch.down_tmp, d_latent, n_ff_exp);
+    if (hipGetLastError() != hipSuccess) return false;
+
+    hipLaunchKernelGGL(MoeWeightedSumKernel,
+                       dim3((d_latent + 255) / 256, n_tokens), dim3(256), 0,
+                       stream, scratch.down_tmp, topk_weights, latent_out,
+                       n_tokens, top_k, d_latent);
   } else {
+    if (hipMemsetAsync(latent_out, 0,
+                       static_cast<std::size_t>(n_tokens) * d_latent *
+                           sizeof(float),
+                       stream) != hipSuccess) {
+      return false;
+    }
     const dim3 up_grid((n_ff_exp + 3) / 4, n_experts);
     hipLaunchKernelGGL(Mxfp4MoeGroupedUpActKernel, up_grid, dim3(128), 0, stream,
                        latent, up_exps.qs, up_exps.scales, scratch.expert_offsets,

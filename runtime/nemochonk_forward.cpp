@@ -69,13 +69,15 @@ SessionState::~SessionState() {
 std::unique_ptr<SessionState> SessionState::Create(const Model& model,
                                                    std::uint32_t max_ctx,
                                                    std::string* error,
-                                                   KvCacheMode kv_mode) {
+                                                   KvCacheMode kv_mode,
+                                                   bool enable_mtp) {
   const auto& cfg = model.config();
   auto st = std::make_unique<SessionState>();
   st->kv_cache_mode = kv_mode;
   st->max_ctx = max_ctx;
 
-  const std::uint32_t total_mqa = cfg.n_mqa_layers + (model.has_mtp() ? 1u : 0u);
+  const bool alloc_mtp = enable_mtp && model.has_mtp();
+  const std::uint32_t total_mqa = cfg.n_mqa_layers + (alloc_mtp ? 1u : 0u);
   const std::size_t last_h_bytes = Align256(cfg.d_model * sizeof(float));
 
   if (kv_mode == KvCacheMode::kFp8) {
@@ -105,7 +107,7 @@ std::unique_ptr<SessionState> SessionState::Create(const Model& model,
       st->idx_k_cache_fp8[i] = p;
       p += idx_layer_bytes;
     }
-    if (model.has_mtp()) {
+    if (alloc_mtp) {
       st->mtp_kv_cache_fp8 = p;
       p += kv_layer_bytes;
       st->mtp_idx_k_cache_fp8 = p;
@@ -140,7 +142,7 @@ std::unique_ptr<SessionState> SessionState::Create(const Model& model,
       st->idx_k_cache[i] = reinterpret_cast<std::uint16_t*>(p);
       p += idx_layer_bytes;
     }
-    if (model.has_mtp()) {
+    if (alloc_mtp) {
       st->mtp_k_cache = reinterpret_cast<std::uint16_t*>(p);
       p += kv_layer_bytes;
       st->mtp_v_cache = reinterpret_cast<std::uint16_t*>(p);
@@ -281,7 +283,7 @@ std::unique_ptr<ForwardEngine> ForwardEngine::Create(
       !alloc_buf(&eng->moe_scratch_.mid_buf,
                  N * cfg.n_expert_used * n_ff_exp) ||
       !alloc_buf(&eng->moe_scratch_.down_tmp,
-                 8 * cfg.n_expert_used * cfg.moe_latent_size) ||
+                 N * cfg.n_expert_used * cfg.moe_latent_size) ||
       !alloc_buf(&eng->moe_scratch_.latent_bf16, N * cfg.moe_latent_size) ||
       !alloc_buf(&eng->moe_scratch_.latent_q8, 8 * cfg.moe_latent_size) ||
       !alloc_buf(&eng->moe_scratch_.latent_q8_d,
@@ -1138,6 +1140,16 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
     if (error) *error = "nemochonk: model has no MTP layer";
     return false;
   }
+  const bool has_mtp_cache =
+      (state->kv_cache_mode == KvCacheMode::kFp8)
+          ? (state->mtp_kv_cache_fp8 != nullptr &&
+             state->mtp_idx_k_cache_fp8 != nullptr)
+          : (state->mtp_k_cache != nullptr && state->mtp_v_cache != nullptr &&
+             state->mtp_idx_k_cache != nullptr);
+  if (!has_mtp_cache) {
+    if (error) *error = "nemochonk: session has no allocated MTP cache";
+    return false;
+  }
   if (tokens.empty()) return true;
   const auto& cfg = model_.config();
   if (!ValidateTokenIds(tokens, cfg.vocab_size, error)) return false;
@@ -1279,6 +1291,16 @@ bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
                                      std::uint32_t draft_vocab_override) {
   if (!model_.has_mtp()) {
     if (error) *error = "nemochonk: model has no MTP layer";
+    return false;
+  }
+  const bool has_mtp_cache =
+      (state->kv_cache_mode == KvCacheMode::kFp8)
+          ? (state->mtp_kv_cache_fp8 != nullptr &&
+             state->mtp_idx_k_cache_fp8 != nullptr)
+          : (state->mtp_k_cache != nullptr && state->mtp_v_cache != nullptr &&
+             state->mtp_idx_k_cache != nullptr);
+  if (!has_mtp_cache) {
+    if (error) *error = "nemochonk: session has no allocated MTP cache";
     return false;
   }
   const auto& cfg = model_.config();

@@ -401,7 +401,7 @@ struct MoeGroupScratch {
   std::int32_t* expert_offsets{nullptr};  // [n_experts + 1] (also group_offsets + active_count for N<=8)
   std::int32_t* sorted_pair_idx{nullptr}; // [max_tokens * top_k] (pair = t * top_k + k)
   float* mid_buf{nullptr};                // [max_tokens * top_k * n_ff_exp]
-  float* down_tmp{nullptr};               // [8 * top_k * d_latent] (optional, for small-batch dedup)
+  float* down_tmp{nullptr};               // [max_tokens * top_k * d_latent] (deterministic down staging)
   std::uint16_t* latent_bf16{nullptr};    // [max_tokens * d_latent] (optional, for WMMA Up)
   std::int8_t* latent_q8{nullptr};        // [8 * d_latent] for small-batch v_dot4 MoE
   float* latent_q8_d{nullptr};            // [8 * (d_latent / 32)]

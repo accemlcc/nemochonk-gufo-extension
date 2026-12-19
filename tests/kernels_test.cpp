@@ -668,7 +668,7 @@ void TestMxfp4Moe(std::mt19937& rng) {
   gs.expert_offsets = DevAlloc<std::int32_t>(std::max(E + 1, 82));
   gs.sorted_pair_idx = DevAlloc<std::int32_t>(N_big * K);
   gs.mid_buf = DevAlloc<float>(N_big * K * FF);
-  gs.down_tmp = DevAlloc<float>(8 * K * D);
+  gs.down_tmp = DevAlloc<float>(N_big * K * D);
   gs.latent_bf16 = DevAlloc<std::uint16_t>(N_big * D);
   gs.latent_q8 = DevAlloc<std::int8_t>(8 * D);
   gs.latent_q8_d = DevAlloc<float>(8 * (D / 32));
@@ -801,11 +801,17 @@ void TestMxfp4Moe(std::mt19937& rng) {
     auto* d_ids80 = ToDev(ids80);
     auto* d_wts80 = ToDev(wts80);
     auto* d_out80 = DevAlloc<float>(std::size_t(N_big) * D);
+    auto* d_out80_b = DevAlloc<float>(std::size_t(N_big) * D);
     assert(LaunchMxfp4MoeGrouped(d_lat80, up_soa, dn_soa, d_ids80, d_wts80,
                                  d_out80, gs, N_big, E, K, D, FF, clamp_lim,
                                  nullptr));
+    assert(LaunchMxfp4MoeGrouped(d_lat80, up_soa, dn_soa, d_ids80, d_wts80,
+                                 d_out80_b, gs, N_big, E, K, D, FF, clamp_lim,
+                                 nullptr));
     CHECK_HIP(hipDeviceSynchronize());
     const auto got80 = FromDev(d_out80, std::size_t(N_big) * D);
+    const auto got80_b = FromDev(d_out80_b, std::size_t(N_big) * D);
+    assert(got80 == got80_b);
     const auto ref80 = compute_ref(lat80, ids80, wts80, N_big);
     float max80 = 0.0f;
     for (float v : ref80) max80 = std::max(max80, std::fabs(v));
@@ -815,6 +821,7 @@ void TestMxfp4Moe(std::mt19937& rng) {
     CHECK_HIP(hipFree(d_ids80));
     CHECK_HIP(hipFree(d_wts80));
     CHECK_HIP(hipFree(d_out80));
+    CHECK_HIP(hipFree(d_out80_b));
   }
 
   CHECK_HIP(hipFree(d_out_sm));

@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(
         stderr,
-        "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--kv-cache fp8|fp16] [--bench|--profile|prompt] [max_new_tokens=64]\n"
+        "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--kv-cache fp8|fp16] [--bench [--check-exact]|--profile|prompt] [max_new_tokens=64]\n"
         "  --profile-long [--context 512..262144] [--attention baseline|topk|tiled|paired|wmma|all] [--wall-only] [--compare]\n"
         "  --mtp-replay PROMPT_TOKENS [--attention MODE] < transcript.i32\n",
         argv[0]);
@@ -30,6 +30,7 @@ int main(int argc, char** argv) {
   const char* quant_name = "bf16";
   KvCacheMode kv_mode = KvCacheMode::kFp8;
   bool bench_mode = false;
+  bool check_exact = false;
   bool profile_mode = false;
   bool profile_long = false;
   probe::Replay replay;
@@ -93,6 +94,8 @@ int main(int argc, char** argv) {
       variant = argv[i];
     } else if (a == "--bench") {
       bench_mode = true;
+    } else if (a == "--check-exact") {
+      check_exact = true;
     } else if (a == "--profile") {
       profile_mode = true;
     } else {
@@ -209,18 +212,27 @@ int main(int argc, char** argv) {
     // Warmup
     std::vector<std::int32_t> wtok(16, 1000);
     wtok[0] = model->tokenizer().bos();
-    (void)engine->ForwardTrunk(state.get(), wtok, false, &logits, nullptr, &err);
+    if (!engine->ForwardTrunk(state.get(), wtok, false, &logits, nullptr, &err)) {
+      std::fprintf(stderr, "profile warmup failed: %s\n", err.c_str());
+      return 1;
+    }
 
     // 1. pp512 (1 warmup to populate hipBLASLt plan cache, then profiled!)
     std::vector<std::int32_t> pp512(512, 1000);
     pp512[0] = model->tokenizer().bos();
     for (int i = 1; i < 512; ++i) pp512[i] = 1000 + (i * 73) % 20000;
-    (void)state->Reset(engine->stream());
-    (void)engine->ForwardTrunk(state.get(), pp512, false, &logits, nullptr, &err);
-    (void)state->Reset(engine->stream());
+    if (!state->Reset(engine->stream()) ||
+        !engine->ForwardTrunk(state.get(), pp512, false, &logits, nullptr, &err) ||
+        !state->Reset(engine->stream())) {
+      std::fprintf(stderr, "profile pp512 warmup failed: %s\n", err.c_str());
+      return 1;
+    }
     ProfileBreakdown p_pp;
     engine->SetProfileBreakdown(&p_pp);
-    (void)engine->ForwardTrunk(state.get(), pp512, false, &logits, nullptr, &err);
+    if (!engine->ForwardTrunk(state.get(), pp512, false, &logits, nullptr, &err)) {
+      std::fprintf(stderr, "profile pp512 failed: %s\n", err.c_str());
+      return 1;
+    }
     dump("pp512 (warm)", p_pp, 1);
 
     // 1b. pp1024 (1 warmup to populate hipBLASLt plan cache, then profiled!)
@@ -228,12 +240,18 @@ int main(int argc, char** argv) {
     pp1024[0] = model->tokenizer().bos();
     for (int i = 1; i < 1024; ++i) pp1024[i] = 1000 + (i * 73) % 20000;
     engine->SetProfileBreakdown(nullptr);
-    (void)state->Reset(engine->stream());
-    (void)engine->ForwardTrunk(state.get(), pp1024, false, &logits, nullptr, &err);
-    (void)state->Reset(engine->stream());
+    if (!state->Reset(engine->stream()) ||
+        !engine->ForwardTrunk(state.get(), pp1024, false, &logits, nullptr, &err) ||
+        !state->Reset(engine->stream())) {
+      std::fprintf(stderr, "profile pp1024 warmup failed: %s\n", err.c_str());
+      return 1;
+    }
     ProfileBreakdown p_pp1024;
     engine->SetProfileBreakdown(&p_pp1024);
-    (void)engine->ForwardTrunk(state.get(), pp1024, false, &logits, nullptr, &err);
+    if (!engine->ForwardTrunk(state.get(), pp1024, false, &logits, nullptr, &err)) {
+      std::fprintf(stderr, "profile pp1024 failed: %s\n", err.c_str());
+      return 1;
+    }
     dump("pp1024 (warm)", p_pp1024, 1);
 
     // 2. tg N=1 (avg of 10)
@@ -241,28 +259,66 @@ int main(int argc, char** argv) {
     engine->SetProfileBreakdown(&p_tg1);
     for (int i = 0; i < 10; ++i) {
       std::int32_t t1[1] = {1200 + i};
-      (void)engine->ForwardTrunk(state.get(), t1, false, &logits, nullptr, &err);
+      if (!engine->ForwardTrunk(state.get(), t1, false, &logits, nullptr, &err)) {
+        std::fprintf(stderr, "profile tg N=1 failed: %s\n", err.c_str());
+        return 1;
+      }
     }
     dump("tg N=1", p_tg1, 10);
+    engine->SetProfileBreakdown(nullptr);
 
-    // 3. verify N=1..7 (all_logits+record_gdp, avg of 5 each) + ForwardMtpGreedy shortlist timing
+    // 3. verify N=1..7 (all_logits+record_gdp, avg of 5 each, un-instrumented)
+    void* gdp_snap = nullptr;
+    if (state->gdp_arena_bytes > 0) {
+      if (hipMalloc(&gdp_snap, state->gdp_arena_bytes) != hipSuccess ||
+          hipMemcpyAsync(gdp_snap, state->gdp_arena, state->gdp_arena_bytes,
+                         hipMemcpyDeviceToDevice, engine->stream()) != hipSuccess ||
+          hipStreamSynchronize(engine->stream()) != hipSuccess) {
+        std::fprintf(stderr, "Failed to snapshot GDP arena\n");
+        if (gdp_snap) (void)hipFree(gdp_snap);
+        return 1;
+      }
+    }
+    const std::uint32_t base_pos = state->pos;
+    auto restore_verify_base = [&]() -> bool {
+      state->pos = base_pos;
+      if (state->gdp_arena_bytes > 0 &&
+          hipMemcpyAsync(state->gdp_arena, gdp_snap, state->gdp_arena_bytes,
+                         hipMemcpyDeviceToDevice, engine->stream()) != hipSuccess) {
+        return false;
+      }
+      return hipStreamSynchronize(engine->stream()) == hipSuccess;
+    };
+
     double v_ms[8]{};
     for (int vn = 1; vn <= 7; ++vn) {
       std::vector<std::int32_t> tv(vn);
       for (int k = 0; k < vn; ++k) tv[k] = 1300 + k * 97;
       // Warmup 1 pass
-      (void)engine->ForwardTrunk(state.get(), tv, true, &logits, nullptr, &err, true);
-      state->pos -= static_cast<std::uint32_t>(vn);
-      auto tvs = std::chrono::steady_clock::now();
-      for (int i = 0; i < 5; ++i) {
-        (void)engine->ForwardTrunk(state.get(), tv, true, &logits, nullptr, &err, true);
-        state->pos -= static_cast<std::uint32_t>(vn);
+      if (!restore_verify_base() ||
+          !engine->ForwardTrunk(state.get(), tv, true, &logits, nullptr, &err, true)) {
+        std::fprintf(stderr, "profile verify N=%d warmup failed: %s\n", vn, err.c_str());
+        if (gdp_snap) (void)hipFree(gdp_snap);
+        return 1;
       }
-      if (hipStreamSynchronize(engine->stream()) != hipSuccess) return 1;
-      v_ms[vn] = std::chrono::duration<double, std::milli>(
-                     std::chrono::steady_clock::now() - tvs)
-                     .count() /
-                 5.0;
+      double sum_ms = 0.0;
+      for (int i = 0; i < 5; ++i) {
+        if (!restore_verify_base()) {
+          std::fprintf(stderr, "profile verify restore failed\n");
+          if (gdp_snap) (void)hipFree(gdp_snap);
+          return 1;
+        }
+        auto tvs = std::chrono::steady_clock::now();
+        if (!engine->ForwardTrunk(state.get(), tv, true, &logits, nullptr, &err, true)) {
+          std::fprintf(stderr, "profile verify N=%d failed: %s\n", vn, err.c_str());
+          if (gdp_snap) (void)hipFree(gdp_snap);
+          return 1;
+        }
+        sum_ms += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - tvs)
+                      .count();
+      }
+      v_ms[vn] = sum_ms / 5.0;
     }
     std::printf("\n=== VERIFY N=1..7 (all_logits+record_gdp, avg of 5) ===\n");
     for (int vn = 1; vn <= 7; ++vn) {
@@ -274,14 +330,29 @@ int main(int argc, char** argv) {
                   vn, v_ms[vn], v_ms[vn] - v_ms[1], row_cost);
     }
 
+    if (!restore_verify_base()) {
+      std::fprintf(stderr, "profile p_ver4 restore failed\n");
+      if (gdp_snap) (void)hipFree(gdp_snap);
+      return 1;
+    }
     ProfileBreakdown p_ver4;
     engine->SetProfileBreakdown(&p_ver4);
     for (int i = 0; i < 5; ++i) {
+      if (!restore_verify_base()) {
+        std::fprintf(stderr, "profile p_ver4 iter restore failed\n");
+        if (gdp_snap) (void)hipFree(gdp_snap);
+        return 1;
+      }
       std::int32_t t4[4] = {1300 + i, 1400 + i, 1500 + i, 1600 + i};
-      (void)engine->ForwardTrunk(state.get(), t4, true, &logits, nullptr, &err, true);
+      if (!engine->ForwardTrunk(state.get(), t4, true, &logits, nullptr, &err, true)) {
+        std::fprintf(stderr, "profile p_ver4 failed: %s\n", err.c_str());
+        if (gdp_snap) (void)hipFree(gdp_snap);
+        return 1;
+      }
     }
     dump("verify N=4 (all_logits+record_gdp)", p_ver4, 5);
     engine->SetProfileBreakdown(nullptr);
+    if (gdp_snap) (void)hipFree(gdp_snap);
 
     if (model->has_mtp()) {
       std::printf("\n=== MTP GREEDY 1-STEP (avg of 10, draft_vocab sweep) ===\n");
@@ -395,6 +466,7 @@ int main(int argc, char** argv) {
         {MtpPolicy::kCost, "cost", 5, 0.0f},
         {MtpPolicy::kCost, "cost", 6, 0.0f},
     };
+    bool any_mismatch = false;
     for (const auto& bp : prompts) {
       gufo::ext::ChatRequest breq;
       breq.messages.emplace_back(gufo::ext::ChatRole::kUser, bp.text);
@@ -527,6 +599,7 @@ int main(int argc, char** argv) {
             }
           }
           const bool exact = (out == ref_out);
+          if (!exact) any_mismatch = true;
           std::printf(
               "[BENCH:%s] dv=%6u %-12s d=%u cf=%.2f: %3zu toks in %6.1f ms -> %5.2f tok/s | "
               "rnd=%2zu dr=%3zu acc=%3zu (%4.1f%%) tok/r=%.2f | "
@@ -550,7 +623,7 @@ int main(int argc, char** argv) {
         }
       }
     }
-    return 0;
+    return (check_exact && any_mismatch) ? 1 : 0;
   }
 
   auto state = SessionState::Create(*model, 4096, &err, kv_mode);

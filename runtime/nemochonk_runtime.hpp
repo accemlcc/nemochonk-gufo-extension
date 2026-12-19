@@ -169,7 +169,12 @@ public:
   [[nodiscard]] static std::unique_ptr<Model> Load(
       const std::filesystem::path& gguf_path, std::string* error,
       DenseQuantMode dense_quant = DenseQuantMode::kBf16,
-      std::uint32_t mtp_draft_vocab = kDefaultMtpDraftVocab);
+      std::uint32_t mtp_draft_vocab = kDefaultMtpDraftVocab,
+      bool enable_mtp_draft_head = true);
+
+  [[nodiscard]] static std::unique_ptr<Model> CreateSyntheticForTest(
+      Config cfg, bool has_mtp,
+      DenseQuantMode dense_quant = DenseQuantMode::kBf16);
 
   [[nodiscard]] const Config& config() const noexcept { return config_; }
   [[nodiscard]] const Tokenizer& tokenizer() const noexcept {
@@ -268,7 +273,7 @@ struct SessionState {
 
   [[nodiscard]] static std::unique_ptr<SessionState> Create(
       const Model& model, std::uint32_t max_ctx, std::string* error,
-      KvCacheMode kv_mode = KvCacheMode::kFp8);
+      KvCacheMode kv_mode = KvCacheMode::kFp8, bool enable_mtp = true);
   bool Reset(hipStream_t stream = nullptr);
 };
 
@@ -446,7 +451,7 @@ public:
   static constexpr std::size_t kPrefillMax = ForwardEngine::kMaxPrefillChunk;
   static constexpr std::size_t kVerifyMax = ForwardEngine::kMaxVerifyTokens;
 
-  using WriteHook = void (*)(void* user_data, std::uint32_t first,
+  using WriteHook = void (*)(void* user_data, bool is_mtp, std::uint32_t first,
                              std::uint32_t end);
 
   static std::unique_ptr<Session> Create(const Model& model,
@@ -496,6 +501,10 @@ public:
     return *state_;
   }
 
+  void NotifyWrite(bool is_mtp, std::uint32_t first, std::uint32_t end) {
+    if (write_hook_) write_hook_(write_hook_data_, is_mtp, first, end);
+  }
+
   // ContinuationAdapter restore hooks:
   [[nodiscard]] std::int32_t* BeginRestore(std::uint32_t n_tokens);
   void CommitRestore(std::uint32_t pos, std::uint32_t mtp_pos);
@@ -507,10 +516,6 @@ private:
         engine_(std::move(engine)),
         state_(std::move(state)),
         enable_mtp_(enable_mtp && model.has_mtp()) {}
-
-  void NotifyWrite(std::uint32_t first, std::uint32_t end) {
-    if (write_hook_) write_hook_(write_hook_data_, first, end);
-  }
 
   const Model& model_;
   std::shared_ptr<ForwardEngine> engine_;

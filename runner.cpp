@@ -82,8 +82,8 @@ std::vector<std::uint8_t> CompatibilityIdentity(
      << "state_abi=" << kStateAbi << '\n'
      << "payload_layout="
      << (kv_cache == KvCacheMode::kFp8
-             ? "nemochonk-rocm-v2-fp8-mqa-idx-f32-gdp"
-             : "nemochonk-rocm-v1-f16-mqa-idx-f32-gdp")
+             ? "nemochonk-rocm-v3-fp8-mqa-idx-f32-gdp"
+             : "nemochonk-rocm-v2-f16-mqa-idx-f32-gdp")
      << '\n'
      << "context_tokens=" << max_context << '\n';
   // Changed reduction order or equal-score selection can affect saved state.
@@ -1049,16 +1049,18 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
     reader = std::shared_ptr<const core::GgufReader>(std::move(owner));
   }
 
+  const bool use_mtp =
+      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
+
   std::string load_err;
-  auto loaded = Model::Load(options.model_path, &load_err, dense_quant_opt);
+  auto loaded = Model::Load(options.model_path, &load_err, dense_quant_opt,
+                            Model::kDefaultMtpDraftVocab, use_mtp);
   if (!loaded) {
     set_error("Failed to load nemochonk: " + load_err);
     return nullptr;
   }
   std::shared_ptr<Model> model(std::move(loaded));
 
-  const bool use_mtp =
-      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
   if (use_mtp && !model->has_mtp()) {
     set_error(
         "nemochonk: --speculative mtp requested, but GGUF has no blk.40 MTP "

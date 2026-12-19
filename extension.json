@@ -152,6 +152,13 @@
       ],
       "role": "test"
     },
+    "nemochonk_adapter_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
     "nemochonk_eval_probe": {
       "requires": [
         "testing",

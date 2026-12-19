@@ -27,11 +27,18 @@ constexpr Rows kTokenChunkRows = 2048;
 constexpr Rows kKvChunkRows = 256;
 
 struct Metadata {
-  std::uint32_t version{1};
+  std::uint32_t version{2};
   std::uint32_t position{0};
   std::uint32_t mtp_position{0};
 };
 static_assert(std::is_trivially_copyable_v<Metadata>);
+
+bool IsMtpPart(ContinuationPart part) noexcept {
+  return part == ContinuationPart::kMtpKRows ||
+         part == ContinuationPart::kMtpVRows ||
+         part == ContinuationPart::kMtpKvRows ||
+         part == ContinuationPart::kMtpIdxKRows;
+}
 
 using Coverage = std::vector<std::pair<std::size_t, std::size_t>>;
 
@@ -76,17 +83,18 @@ public:
     }
   }
 
-  static void OnWrite(void* data, std::uint32_t first, std::uint32_t end) {
-    static_cast<State*>(data)->BeforeWrite(first, end);
+  static void OnWrite(void* data, bool is_mtp, std::uint32_t first,
+                      std::uint32_t end) {
+    static_cast<State*>(data)->BeforeWrite(is_mtp, first, end);
   }
 
-  void BeforeWrite(Rows first, Rows end) {
+  void BeforeWrite(bool is_mtp, Rows first, Rows end) {
     if (restoring || failed || pending) {
       throw std::logic_error("nemochonk slot is not ready for mutation");
     }
     if (first >= end) return;
     for (const auto& c : adapter.components_) {
-      if (cache::HasRows(c.descriptor.kind)) {
+      if (cache::HasRows(c.descriptor.kind) && IsMtpPart(c.part) == is_mtp) {
         guard.BeforeOverwrite(c.descriptor.id, first, end);
       }
     }
@@ -180,7 +188,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   const auto add = [&](ContinuationPart part, std::uint32_t mqa_idx,
                        cache::ComponentDescriptor d) {
     d.id = {static_cast<std::uint32_t>(components_.size() + 1)};
-    d.layout_version = (kv_cache_mode_ == KvCacheMode::kFp8) ? 2u : 1u;
+    d.layout_version = (kv_cache_mode_ == KvCacheMode::kFp8) ? 4u : 3u;
     components_.push_back({d, part, mqa_idx});
   };
 
@@ -288,7 +296,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
     }
   };
-  put(kv_cache_mode_ == KvCacheMode::kFp8 ? 2u : 1u);  // Component layout version
+  put(kv_cache_mode_ == KvCacheMode::kFp8 ? 4u : 3u);  // Component layout version
   put(enable_mtp_ ? 1u : 0u);
   put(context);
 }
@@ -327,9 +335,18 @@ std::vector<cache::ComponentPosition> ContinuationAdapter::PositionsAt(
   std::vector<cache::ComponentPosition> positions;
   positions.reserve(components_.size());
   for (const auto& c : components_) {
-    positions.push_back({c.descriptor.id, tokens});
+    const Rows valid =
+        IsMtpPart(c.part) ? (tokens > 0 ? tokens - 1 : 0) : tokens;
+    positions.push_back({c.descriptor.id, valid});
   }
   return positions;
+}
+
+Rows ContinuationAdapter::ComponentRows(const State& state,
+                                        const ContinuationComponent& c) const {
+  const Rows tokens = state.Tokens();
+  if (IsMtpPart(c.part)) return tokens > 0 ? (tokens - 1) : 0;
+  return tokens;
 }
 
 std::vector<cache::BackingClass> ContinuationAdapter::BackingPlan(
@@ -371,7 +388,12 @@ std::vector<cache::ComponentPosition> ContinuationAdapter::Positions(
   if (!state.IsValid()) {
     throw std::logic_error("cannot query an invalid nemochonk slot");
   }
-  return PositionsAt(state.Tokens());
+  const Rows tokens = state.Tokens();
+  if (enable_mtp_ && tokens > 0 &&
+      state.session->mtp_position() != tokens - 1) {
+    throw std::logic_error("nemochonk MTP position out of sync with trunk");
+  }
+  return PositionsAt(tokens);
 }
 
 std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
@@ -563,7 +585,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
   }
   const auto row = c.descriptor.row_bytes;
   if (!cache::HasRows(c.descriptor.kind) || first > end ||
-      end > state.Tokens() || bytes.size() != (end - first) * row) {
+      end > ComponentRows(state, c) || bytes.size() != (end - first) * row) {
     throw std::invalid_argument("invalid nemochonk row capture");
   }
   const std::byte* source = nullptr;
@@ -592,7 +614,7 @@ std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
   const auto& c = Component(id);
   if (c.part == ContinuationPart::kTokens || !cache::HasRows(c.descriptor.kind))
     return {};
-  if (!state.IsValid() || first >= end || end > state.Tokens()) {
+  if (!state.IsValid() || first >= end || end > ComponentRows(state, c)) {
     throw std::invalid_argument("invalid nemochonk borrowed range");
   }
   const auto row = c.descriptor.row_bytes;
@@ -664,7 +686,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
       offset > total || bytes.size() > total - offset) {
     throw std::invalid_argument("invalid nemochonk private piece");
   }
-  Metadata metadata{.version = 1,
+  Metadata metadata{.version = Metadata{}.version,
                     .position = static_cast<std::uint32_t>(state.Tokens()),
                     .mtp_position = state.session->mtp_position()};
   auto pieces = PrivateRegion(state, c);
@@ -767,8 +789,11 @@ bool ContinuationAdapter::Validate(
     if (!Covered(state.coverage[i], total)) return refuse();
   }
   const auto n = state.expected.front().valid_rows;
+  const std::uint32_t expected_mtp =
+      enable_mtp_ ? (n > 0 ? static_cast<std::uint32_t>(n - 1) : 0u) : 0u;
   if (state.metadata.version != Metadata{}.version ||
-      state.metadata.position != n) {
+      state.metadata.position != n ||
+      state.metadata.mtp_position != expected_mtp) {
     return refuse();
   }
   state.session->CommitRestore(state.metadata.position,

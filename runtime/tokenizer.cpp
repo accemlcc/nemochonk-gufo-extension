@@ -6,6 +6,8 @@
 #include <array>
 #include <climits>
 #include <cstdint>
+#include <functional>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -174,6 +176,11 @@ std::size_t MatchBranch2Body(std::string_view text, std::size_t p) noexcept {
   return end;
 }
 
+struct DigitRunState {
+  std::size_t end{0};
+  std::size_t rem{0};
+};
+
 // Tekken `tekken-num3` pretokenizer regex:
 //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
 // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Lu}\p{Lt}\p{Lm}\p{Lo}]+\p{M}*
@@ -182,8 +189,8 @@ std::size_t MatchBranch2Body(std::string_view text, std::size_t p) noexcept {
 // | \s*?[\r\n]+
 // | \s+(?!\S)
 // | \s+
-std::size_t TekkenNum3PieceEnd(std::string_view text,
-                               std::size_t offset) noexcept {
+std::size_t TekkenNum3PieceEnd(std::string_view text, std::size_t offset,
+                               DigitRunState* digits = nullptr) noexcept {
   const Utf8Cp first = DecodeUtf8(text, offset);
   const bool opt_prefix =
       !IsNewline(first.cp) && !IsLetter(first.cp) && !IsNumber(first.cp);
@@ -209,18 +216,27 @@ std::size_t TekkenNum3PieceEnd(std::string_view text,
   // Branch 3: right-aligned groups of 1..3 digits: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
   if (IsNumber(first.cp)) {
     std::size_t count = 0;
-    std::size_t scan = offset;
-    while (scan < text.size()) {
-      const Utf8Cp c = DecodeUtf8(text, scan);
-      if (!IsNumber(c.cp)) break;
-      ++count;
-      scan += c.len;
+    if (digits != nullptr && offset < digits->end) {
+      count = digits->rem;
+    } else {
+      std::size_t scan = offset;
+      while (scan < text.size()) {
+        const Utf8Cp c = DecodeUtf8(text, scan);
+        if (!IsNumber(c.cp)) break;
+        ++count;
+        scan += c.len;
+      }
+      if (digits != nullptr) {
+        digits->end = scan;
+        digits->rem = count;
+      }
     }
     const std::size_t take = (count % 3 == 0) ? 3 : (count % 3);
     std::size_t end = offset;
     for (std::size_t k = 0; k < take; ++k) {
       end += DecodeUtf8(text, end).len;
     }
+    if (digits != nullptr) digits->rem = (count > take) ? (count - take) : 0;
     return end;
   }
 
@@ -283,9 +299,10 @@ std::size_t TekkenNum3PieceEnd(std::string_view text,
 
 std::vector<std::string_view> SplitTekkenNum3(std::string_view text) {
   std::vector<std::string_view> pieces;
+  DigitRunState digits;
   std::size_t pos = 0;
   while (pos < text.size()) {
-    std::size_t end = TekkenNum3PieceEnd(text, pos);
+    std::size_t end = TekkenNum3PieceEnd(text, pos, &digits);
     if (end <= pos) end = pos + DecodeUtf8(text, pos).len;
     pieces.push_back(text.substr(pos, end - pos));
     pos = end;
@@ -398,21 +415,87 @@ void Tokenizer::EmitPiece(std::string_view piece,
     off += cp.len;
   }
   std::string key;
-  while (sym.size() >= 2) {
-    int best = -1;
-    std::int32_t best_rank = INT32_MAX;
-    for (std::size_t i = 0; i + 1 < sym.size(); ++i) {
-      key.assign(sym[i]).append(" ").append(sym[i + 1]);
-      const auto it = merge_rank_.find(key);
-      if (it != merge_rank_.end() && it->second < best_rank) {
-        best_rank = it->second;
-        best = static_cast<int>(i);
+  if (sym.size() <= 16) {
+    while (sym.size() >= 2) {
+      int best = -1;
+      std::int32_t best_rank = INT32_MAX;
+      for (std::size_t i = 0; i + 1 < sym.size(); ++i) {
+        key.assign(sym[i]).append(" ").append(sym[i + 1]);
+        const auto it = merge_rank_.find(key);
+        if (it != merge_rank_.end() && it->second < best_rank) {
+          best_rank = it->second;
+          best = static_cast<int>(i);
+        }
       }
+      if (best < 0) break;
+      sym[static_cast<std::size_t>(best)] +=
+          sym[static_cast<std::size_t>(best) + 1];
+      sym.erase(sym.begin() + best + 1);
     }
-    if (best < 0) break;
-    sym[static_cast<std::size_t>(best)] +=
-        sym[static_cast<std::size_t>(best) + 1];
-    sym.erase(sym.begin() + best + 1);
+  } else {
+    const std::size_t n = sym.size();
+    std::vector<std::int32_t> prev(n, -1);
+    std::vector<std::int32_t> next(n, -1);
+    std::vector<bool> alive(n, true);
+    std::vector<std::uint32_t> ver(n, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+      prev[i] = (i > 0) ? static_cast<std::int32_t>(i - 1) : -1;
+      next[i] = (i + 1 < n) ? static_cast<std::int32_t>(i + 1) : -1;
+    }
+    struct HeapEntry {
+      std::int32_t rank;
+      std::int32_t left;
+      std::int32_t right;
+      std::uint32_t left_ver;
+      std::uint32_t right_ver;
+      bool operator>(const HeapEntry& o) const noexcept {
+        return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
+      }
+    };
+    std::priority_queue<HeapEntry, std::vector<HeapEntry>,
+                        std::greater<HeapEntry>>
+        pq;
+    const auto push_pair = [&](std::int32_t l, std::int32_t r) {
+      if (l < 0 || r < 0) return;
+      key.assign(sym[static_cast<std::size_t>(l)])
+          .append(" ")
+          .append(sym[static_cast<std::size_t>(r)]);
+      const auto it = merge_rank_.find(key);
+      if (it != merge_rank_.end()) {
+        pq.push({it->second, l, r, ver[static_cast<std::size_t>(l)],
+                 ver[static_cast<std::size_t>(r)]});
+      }
+    };
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+      push_pair(static_cast<std::int32_t>(i), static_cast<std::int32_t>(i + 1));
+    }
+    while (!pq.empty()) {
+      const HeapEntry e = pq.top();
+      pq.pop();
+      const auto l = static_cast<std::size_t>(e.left);
+      const auto r = static_cast<std::size_t>(e.right);
+      if (!alive[l] || !alive[r] || next[l] != e.right ||
+          ver[l] != e.left_ver || ver[r] != e.right_ver) {
+        continue;
+      }
+      sym[l] += sym[r];
+      alive[r] = false;
+      ++ver[l];
+      ++ver[r];
+      const std::int32_t nr = next[r];
+      next[l] = nr;
+      if (nr >= 0) prev[static_cast<std::size_t>(nr)] = e.left;
+      push_pair(prev[l], e.left);
+      push_pair(e.left, nr);
+    }
+    std::size_t write = 0;
+    for (std::int32_t cur = 0; cur >= 0;
+         cur = next[static_cast<std::size_t>(cur)]) {
+      const auto ci = static_cast<std::size_t>(cur);
+      if (write != ci) sym[write] = std::move(sym[ci]);
+      ++write;
+    }
+    sym.resize(write);
   }
   for (const auto& s : sym) {
     const auto it = token_to_id_.find(s);
@@ -432,10 +515,11 @@ void Tokenizer::EmitPiece(std::string_view piece,
 
 void Tokenizer::EncodePlain(std::string_view text,
                             std::vector<std::int32_t>* out) const {
+  DigitRunState digits;
   std::size_t pos = 0;
   std::unordered_map<std::string_view, std::vector<std::int32_t>> memo;
   while (pos < text.size()) {
-    std::size_t end = TekkenNum3PieceEnd(text, pos);
+    std::size_t end = TekkenNum3PieceEnd(text, pos, &digits);
     if (end <= pos) end = pos + DecodeUtf8(text, pos).len;
     const std::string_view piece = text.substr(pos, end - pos);
     pos = end;

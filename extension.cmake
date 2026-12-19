@@ -112,6 +112,8 @@ _nemochonk_test(kernels "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_nemochonk_hip gufo_ext_hip roc::hipblas)
 _nemochonk_test(vision "hip;gpu;vision;gfx1151"
   LINK_LIBRARIES gufo_nemochonk_hip gufo_ext_hip roc::hipblas)
+_nemochonk_test(adapter "hip;gpu;cache;gfx1151"
+  LINK_LIBRARIES gufo_nemochonk_text gufo_nemochonk_hip gufo_nemochonk gufo_ext_cache gufo_ext_hip)
 
 install(FILES
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"

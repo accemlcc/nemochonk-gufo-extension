@@ -108,6 +108,8 @@ private:
       cache::ComponentId id) const;
   [[nodiscard]] std::vector<cache::ComponentPosition> PositionsAt(
       cache::Rows tokens) const;
+  [[nodiscard]] cache::Rows ComponentRows(
+      const State& state, const ContinuationComponent& c) const;
   [[nodiscard]] void* RowBasePtr(State& state,
                                  const ContinuationComponent& c) const;
   [[nodiscard]] const void* RowBasePtr(const State& state,

@@ -19,7 +19,7 @@ std::unique_ptr<Session> Session::Create(const Model& model,
                                          std::uint32_t max_ctx, bool enable_mtp,
                                          std::string* error,
                                          KvCacheMode kv_mode) {
-  auto st = SessionState::Create(model, max_ctx, error, kv_mode);
+  auto st = SessionState::Create(model, max_ctx, error, kv_mode, enable_mtp);
   if (!st) return nullptr;
   return std::unique_ptr<Session>(
       new Session(model, std::move(engine), std::move(st), enable_mtp));
@@ -58,7 +58,13 @@ bool Session::Prompt(std::span<const std::int32_t> tokens, std::string* error) {
   if (tokens.empty()) return true;
   const std::uint32_t start = state_->pos;
   const std::uint32_t count = static_cast<std::uint32_t>(tokens.size());
-  NotifyWrite(start, start + count);
+  NotifyWrite(false, start, start + count);
+  if (enable_mtp_) {
+    const std::uint32_t mtp_first = (start > 0) ? (start - 1) : 0;
+    const std::uint32_t mtp_end =
+        (start + count > 0) ? (start + count - 1) : 0;
+    if (mtp_first < mtp_end) NotifyWrite(true, mtp_first, mtp_end);
+  }
 
   const auto& cfg = model_.config();
   const std::size_t D = cfg.d_model;
@@ -112,9 +118,10 @@ bool Session::Prompt(std::span<const std::int32_t> tokens, std::string* error) {
 
 bool Session::Step(std::int32_t token, std::string* error) {
   const std::uint32_t start = state_->pos;
-  NotifyWrite(start, start + 1);
+  NotifyWrite(false, start, start + 1);
 
   if (enable_mtp_ && start > 0) {
+    NotifyWrite(true, start - 1, start);
     // Advance MTP at mtp_pos == start - 1 with (token, prev_last_hidden)
     std::int32_t one[1] = {token};
     if (!engine_->ForwardMtp(state_.get(), one, state_->last_hidden, false,
@@ -147,6 +154,7 @@ bool Session::DraftMtp(std::int32_t anchor_token, std::uint32_t max_drafts,
   const std::uint32_t steps =
       std::min<std::uint32_t>({max_drafts, room, static_cast<std::uint32_t>(kVerifyMax - 1)});
   if (steps == 0) return true;
+  NotifyWrite(true, saved_mtp_pos, saved_mtp_pos + steps);
 
   const std::size_t D = model_.config().d_model;
   float* h_ping = engine_->d_mtp_h_scratch();
@@ -205,7 +213,7 @@ bool Session::VerifyTokens(std::span<const std::int32_t> tokens,
   }
   const std::uint32_t start = state_->pos;
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
-  NotifyWrite(start, start + n);
+  NotifyWrite(false, start, start + n);
 
   const std::size_t D = model_.config().d_model;
   float* vh = engine_->d_verify_hidden_buf();
@@ -269,6 +277,7 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
 
   // Sync MTP KV cache with the `kept` accepted tokens & TRUE trunk hidden states [prev_h, h_0 .. h_{kept-2}]!
   if (enable_mtp_ && verify_start_pos_ > 0) {
+    NotifyWrite(true, verify_start_pos_ - 1, verify_start_pos_ - 1 + kept);
     if (!engine_->ForwardMtp(
             state_.get(),
             std::span<const std::int32_t>(verify_tokens_.data(), kept), vh,

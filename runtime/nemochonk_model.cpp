@@ -255,10 +255,20 @@ Model::~Model() {
   }
 }
 
+std::unique_ptr<Model> Model::CreateSyntheticForTest(
+    Config cfg, bool has_mtp, DenseQuantMode dense_quant) {
+  std::unique_ptr<Model> model(new Model());
+  model->config_ = std::move(cfg);
+  model->has_mtp_ = has_mtp;
+  model->dense_quant_ = dense_quant;
+  return model;
+}
+
 std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
                                    std::string* error,
                                    DenseQuantMode dense_quant,
-                                   std::uint32_t mtp_draft_vocab) {
+                                   std::uint32_t mtp_draft_vocab,
+                                   bool enable_mtp_draft_head) {
   core::GgufOpenOptions opts{};
   opts.allow_unsized_tensors = true;
   auto reader = core::GgufReader::OpenFile(gguf_path, error, opts);
@@ -468,7 +478,7 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
 
   // Build fast Q4 SoA shortlist shadow copy of output.weight for MTP greedy
   // drafting BEFORE freeing any temporary BF16 output.weight buffer!
-  if (model->has_mtp_ && output_bf16_ptr != nullptr &&
+  if (enable_mtp_draft_head && model->has_mtp_ && output_bf16_ptr != nullptr &&
       (cfg.d_model % 32u) == 0u) {
     const std::uint32_t draft_vocab =
         (mtp_draft_vocab == 0u || mtp_draft_vocab > cfg.vocab_size)

@@ -120,7 +120,7 @@ On `q4` at 91K, all 44 `greedy_ids` are bit-identical to FP16 KV (`c50e5a5`), an
 
 ### Prefix Cache & Gufo Control
 
-- **Disk-cache identity**: `fp8` uses `payload_layout=nemochonk-rocm-v2-fp8-mqa-idx-f32-gdp` (component layout v2) and `fp16` uses `payload_layout=nemochonk-rocm-v1-f16-mqa-idx-f32-gdp` (v1). Different quantization, attention, KV, and MTP modes keep separate cache identities.
+- **Disk-cache identity**: `fp8` uses `payload_layout=nemochonk-rocm-v3-fp8-mqa-idx-f32-gdp` (component layout v4) and `fp16` uses `payload_layout=nemochonk-rocm-v2-f16-mqa-idx-f32-gdp` (v3). Different quantization, attention, KV, and MTP modes keep separate cache identities.
 - **Reuse verification**: The extension exposes shared system/tools/settings prefixes and stable boundaries before replaceable final user turns. Check `cached_tokens`, `prefill_tokens`, and `ttft_ms` in the server log across follow-up turns.
 - **Gufo Control**: See the commented NemoChonk entry in [Gufo Control's example configuration](https://github.com/accemlcc/gufo-control/blob/main/config.example.yaml). Decode executes serially across sessions.
 

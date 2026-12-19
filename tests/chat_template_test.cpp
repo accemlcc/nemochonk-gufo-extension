@@ -1,11 +1,15 @@
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "chat_template.hpp"
@@ -296,6 +300,118 @@ void TestGgufTokenizer(const char* path) {
       image.prompt.substr(0, image.cache_prefix_bytes), image.literal_spans);
   assert(vision.cache_prefix_tokens == before.size() + 5);
   std::puts("PASS: NemoChonk GGUF token and checkpoint parity");
+
+  // Performance + exact naive O(L^2) BPE parity tests for long runs.
+  const auto tokens_arr = reader->GetMetadataStringArray("tokenizer.ggml.tokens");
+  const auto merges_arr = reader->GetMetadataStringArray("tokenizer.ggml.merges");
+  std::unordered_map<std::string, std::int32_t> tok_id;
+  tok_id.reserve(tokens_arr.size());
+  for (std::size_t i = 0; i < tokens_arr.size(); ++i)
+    tok_id.emplace(std::string(tokens_arr[i]), static_cast<std::int32_t>(i));
+  std::unordered_map<std::string, std::int32_t> merge_rank;
+  merge_rank.reserve(merges_arr.size());
+  for (std::size_t i = 0; i < merges_arr.size(); ++i)
+    merge_rank.emplace(std::string(merges_arr[i]), static_cast<std::int32_t>(i));
+
+  auto gpt_printable = [](std::uint32_t b) {
+    return (b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
+           (b >= 174 && b <= 255);
+  };
+  std::array<std::uint32_t, 256> b2cp{};
+  {
+    std::uint32_t next_cp = 0;
+    for (std::uint32_t x = 0; x < 256; ++x)
+      b2cp[x] = gpt_printable(x) ? x : (256u + next_cp++);
+  }
+  auto utf8_put = [](std::string* out, std::uint32_t cp) {
+    if (cp <= 0x7f) {
+      out->push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7ff) {
+      out->push_back(static_cast<char>(0xc0 | (cp >> 6)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else {
+      out->push_back(static_cast<char>(0xe0 | (cp >> 12)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+  };
+  auto naive_encode = [&](std::string_view text) {
+    std::vector<std::int32_t> out;
+    for (const std::string_view piece : SplitTekkenNum3(text)) {
+      std::vector<std::string> sym;
+      sym.reserve(piece.size());
+      for (const char c : piece) {
+        std::string s;
+        utf8_put(&s, b2cp[static_cast<std::uint8_t>(c)]);
+        sym.push_back(std::move(s));
+      }
+      std::string key;
+      while (sym.size() >= 2) {
+        int best = -1;
+        std::int32_t best_rank = INT32_MAX;
+        for (std::size_t i = 0; i + 1 < sym.size(); ++i) {
+          key.assign(sym[i]).append(" ").append(sym[i + 1]);
+          const auto it = merge_rank.find(key);
+          if (it != merge_rank.end() && it->second < best_rank) {
+            best_rank = it->second;
+            best = static_cast<int>(i);
+          }
+        }
+        if (best < 0) break;
+        sym[static_cast<std::size_t>(best)] +=
+            sym[static_cast<std::size_t>(best) + 1];
+        sym.erase(sym.begin() + best + 1);
+      }
+      for (const auto& s : sym) {
+        const auto it = tok_id.find(s);
+        assert(it != tok_id.end());
+        out.push_back(it->second);
+      }
+    }
+    return out;
+  };
+
+  // Exact parity vs naive O(L^2) BPE reference merge.
+  std::string mixed;
+  while (mixed.size() < 512)
+    mixed += "Grüezi! Hello_world_1234567890 — café/東京\n";
+  mixed.resize(512);
+  while (!mixed.empty() && (static_cast<unsigned char>(mixed.back()) & 0xc0) == 0x80)
+    mixed.pop_back();
+  if (!mixed.empty() && static_cast<unsigned char>(mixed.back()) >= 0xc0)
+    mixed.pop_back();
+  const std::vector<std::pair<const char*, std::string>> parity_cases = {
+      {"a64", std::string(64, 'a')},
+      {"a256", std::string(256, 'a')},
+      {"a1024", std::string(1024, 'a')},
+      {"mixed512", mixed},
+      {"d1024", std::string(1024, '1')},
+  };
+  for (const auto& [name, s] : parity_cases) {
+    const auto got = tokenizer->Encode(s);
+    const auto exp = naive_encode(s);
+    if (got != exp) {
+      std::cerr << "FAIL [bpe_parity:" << name << "] got=" << got.size()
+                << " exp=" << exp.size() << "\n";
+      std::exit(1);
+    }
+    assert(tokenizer->Decode(got) == s);
+  }
+  std::puts("PASS: BPE heap vs naive O(L^2) parity");
+
+  // 16 KiB single-run roundtrip and latency checks.
+  for (const char ch : {'a', '1'}) {
+    const std::string input(16384, ch);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ids = tokenizer->Encode(input);
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    std::printf("Encode 16KiB '%c': %zu tokens in %.2f ms\n", ch, ids.size(), ms);
+    assert(tokenizer->Decode(ids) == input);
+    assert(ms < 150.0);
+  }
+  std::puts("PASS: 16 KiB tokenizer latency and roundtrip");
 }
 
 void TestMtpCostPolicy() {
@@ -346,6 +462,24 @@ void TestTekkenNum3() {
              {"HTMLParser", " ABCdef", " Abc", "DEF"}, "camel_upper");
   CheckVecEq(SplitTekkenNum3("foo   \n\nbar"),
              {"foo", "   \n\n", "bar"}, "ws_newlines");
+
+  for (const std::size_t n : {4096u, 8192u, 16384u}) {
+    const std::string digits(n, '1');
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto pieces = SplitTekkenNum3(digits);
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    std::printf("SplitTekkenNum3 %zu digits: %zu pieces in %.2f ms\n", n,
+                pieces.size(), ms);
+    const std::size_t expected_pieces = (n + 2) / 3;
+    const std::size_t head_len = (n % 3 == 0) ? 3 : (n % 3);
+    assert(pieces.size() == expected_pieces);
+    assert(pieces.front().size() == head_len);
+    for (std::size_t i = 1; i < pieces.size(); ++i)
+      assert(pieces[i].size() == 3);
+    assert(ms < 50.0);
+  }
 }
 
 }  // namespace
