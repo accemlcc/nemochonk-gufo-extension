@@ -66,7 +66,8 @@ constexpr const char* DenseQuantName(DenseQuantMode mode) noexcept {
 
 std::vector<std::uint8_t> CompatibilityIdentity(
     std::string_view artifact_fingerprint, std::uint32_t max_context,
-    DenseQuantMode dense_quant, std::string_view attention, bool use_mtp) {
+    DenseQuantMode dense_quant, std::string_view attention, bool use_mtp,
+    KvCacheMode kv_cache) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "nemochonk disk cache requires an artifact fingerprint");
@@ -79,7 +80,11 @@ std::vector<std::uint8_t> CompatibilityIdentity(
      << "tokenizer=tekken-num3-v1\n"
      << "chat_template=mistral5-nemochonk-v1\n"
      << "state_abi=" << kStateAbi << '\n'
-     << "payload_layout=nemochonk-rocm-v1-f16-mqa-idx-f32-gdp\n"
+     << "payload_layout="
+     << (kv_cache == KvCacheMode::kFp8
+             ? "nemochonk-rocm-v2-fp8-mqa-idx-f32-gdp"
+             : "nemochonk-rocm-v1-f16-mqa-idx-f32-gdp")
+     << '\n'
      << "context_tokens=" << max_context << '\n';
   // Changed reduction order or equal-score selection can affect saved state.
   if (attention == "all" || attention == "wmma") {
@@ -400,7 +405,7 @@ public:
                       std::string artifact_fingerprint, std::size_t sessions,
                       bool use_mtp, std::uint32_t mtp_drafts, MtpPolicy mtp_policy,
                       std::string default_reasoning_effort,
-                      std::string_view attention)
+                      std::string_view attention, KvCacheMode kv_cache_mode)
       : model_(std::move(model)),
         engine_(std::move(engine)),
         vision_(std::move(vision)),
@@ -411,6 +416,7 @@ public:
         use_mtp_(use_mtp),
         mtp_drafts_(mtp_drafts),
         mtp_policy_(mtp_policy),
+        kv_cache_mode_(kv_cache_mode),
         default_reasoning_effort_(std::move(default_reasoning_effort)),
         eos_id_(model_->tokenizer().eos()),
         tool_call_id_(model_->tokenizer().Find(NemoChonkTokens::kToolCallOpen)),
@@ -428,7 +434,8 @@ public:
         artifact_fingerprint.empty()
             ? ProcessIdentity(model_.get(), max_context_)
             : CompatibilityIdentity(artifact_fingerprint, max_context_,
-                                    model_->dense_quant(), attention, use_mtp_);
+                                    model_->dense_quant(), attention, use_mtp_,
+                                    kv_cache_mode_);
   }
 
   [[nodiscard]] std::string ToolDialectId() const override {
@@ -445,7 +452,8 @@ public:
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t /*ram*/) const override {
     auto adapter = std::make_unique<ContinuationAdapter>(
-        model_, engine_, max_context_, component_identity_, use_mtp_);
+        model_, engine_, max_context_, component_identity_, use_mtp_,
+        kv_cache_mode_);
     return hip::CreateHipComponentCacheResources(
         std::move(adapter), ledger,
         {[] { return CacheCeilingBytes(); },
@@ -926,6 +934,7 @@ private:
   bool use_mtp_;
   std::uint32_t mtp_drafts_;
   MtpPolicy mtp_policy_;
+  KvCacheMode kv_cache_mode_{KvCacheMode::kFp8};
   std::string default_reasoning_effort_;
   std::int32_t eos_id_;
   std::int32_t tool_call_id_{-1};
@@ -997,6 +1006,19 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
   if (!attention) {
     set_error("--nemochonk-attention must be baseline, topk, tiled, paired, wmma, or all");
     return nullptr;
+  }
+
+  KvCacheMode kv_cache_opt = KvCacheMode::kFp8;
+  if (const auto* val = ext::FindOption<std::string>(options.provider_options,
+                                                     "--kv-cache")) {
+    if (*val == "fp8") {
+      kv_cache_opt = KvCacheMode::kFp8;
+    } else if (*val == "fp16") {
+      kv_cache_opt = KvCacheMode::kFp16;
+    } else {
+      set_error("--kv-cache must be fp8 or fp16");
+      return nullptr;
+    }
   }
 
   DenseQuantMode dense_quant_opt = DenseQuantMode::kBf16;
@@ -1098,6 +1120,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
                                      (vision ? vision->resident_bytes() : 0u)) +
                       " dense_quant=" + DenseQuantName(model->dense_quant()) +
                       " attention=" + attention_name +
+                      " kv_cache=" + KvCacheModeName(kv_cache_opt) +
                       " context=" + std::to_string(max_context) +
                       " mtp=" + (use_mtp ? "on" : "off") +
                       " mtp_drafts=" +
@@ -1115,7 +1138,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
         std::move(model), std::move(engine), std::move(vision), name,
         max_context, std::move(model_fingerprint), options.session_count,
         use_mtp, static_cast<std::uint32_t>(mtp_drafts_opt), mtp_policy,
-        std::move(effort_opt), attention_name);
+        std::move(effort_opt), attention_name, kv_cache_opt);
   } catch (const std::exception& e) {
     set_error(std::string("nemochonk runner init failed: ") + e.what());
     return nullptr;

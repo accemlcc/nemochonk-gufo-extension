@@ -19,6 +19,12 @@ namespace gufo::models::nemochonk {
 
 enum class MtpPolicy { kClassic, kConservative, kCost };
 
+enum class KvCacheMode : std::uint8_t { kFp16 = 0, kFp8 = 1 };
+
+constexpr const char* KvCacheModeName(KvCacheMode mode) noexcept {
+  return (mode == KvCacheMode::kFp8) ? "fp8" : "fp16";
+}
+
 struct Config {
   std::uint32_t block_count{41};
   std::uint32_t nextn_layers{1};
@@ -222,6 +228,7 @@ private:
 
 // Per-session mutable GPU state.
 struct SessionState {
+  KvCacheMode kv_cache_mode{KvCacheMode::kFp8};
   std::uint32_t max_ctx{0};
   std::uint32_t pos{0};
   std::uint32_t mtp_pos{0};
@@ -230,12 +237,18 @@ struct SessionState {
   std::vector<std::uint16_t*> v_cache;
   std::vector<std::uint16_t*> idx_k_cache;
 
+  std::vector<std::uint8_t*> kv_cache_fp8;
+  std::vector<std::uint8_t*> idx_k_cache_fp8;
+
   std::vector<float*> gdp_conv_state;
   std::vector<float*> gdp_ssm_state;
 
   std::uint16_t* mtp_k_cache{nullptr};
   std::uint16_t* mtp_v_cache{nullptr};
   std::uint16_t* mtp_idx_k_cache{nullptr};
+
+  std::uint8_t* mtp_kv_cache_fp8{nullptr};
+  std::uint8_t* mtp_idx_k_cache_fp8{nullptr};
 
   float* last_hidden{nullptr};
 
@@ -254,7 +267,8 @@ struct SessionState {
   SessionState& operator=(const SessionState&) = delete;
 
   [[nodiscard]] static std::unique_ptr<SessionState> Create(
-      const Model& model, std::uint32_t max_ctx, std::string* error);
+      const Model& model, std::uint32_t max_ctx, std::string* error,
+      KvCacheMode kv_mode = KvCacheMode::kFp8);
   bool Reset(hipStream_t stream = nullptr);
 };
 
@@ -348,9 +362,17 @@ private:
                 float* d_hidden_out, bool record_gdp_steps, ImageInputs* images,
                 std::string* error);
 
+  struct MqaCacheView {
+    bool fp8{false};
+    std::uint16_t* k16{nullptr};
+    std::uint16_t* v16{nullptr};
+    std::uint16_t* idx16{nullptr};
+    std::uint8_t* kv8{nullptr};
+    std::uint8_t* idx8{nullptr};
+  };
+
   bool RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
-                   std::uint16_t* k_cache, std::uint16_t* v_cache,
-                   std::uint16_t* idx_k_cache, float* d_out, int pos0,
+                   const MqaCacheView& cache, float* d_out, int pos0,
                    int n_tokens, std::string* error);
 
   bool RunMoeBlock(const LayerWeights& L, const float* d_x_norm,
@@ -430,7 +452,8 @@ public:
   static std::unique_ptr<Session> Create(const Model& model,
                                          std::shared_ptr<ForwardEngine> engine,
                                          std::uint32_t max_ctx, bool enable_mtp,
-                                         std::string* error);
+                                         std::string* error,
+                                         KvCacheMode kv_mode = KvCacheMode::kFp8);
 
   void SetWriteHook(WriteHook hook, void* user_data) noexcept {
     write_hook_ = hook;

@@ -17,9 +17,11 @@ enum class ContinuationPart : std::uint8_t {
   kTokens,
   kMqaKRows,
   kMqaVRows,
+  kMqaKvRows,
   kMqaIdxKRows,
   kMtpKRows,
   kMtpVRows,
+  kMtpKvRows,
   kMtpIdxKRows,
   kGdpState,  // Contiguous gdp_arena (all 32 GDP conv+ssm states) + last_hidden
   kLogits,
@@ -37,7 +39,8 @@ public:
   ContinuationAdapter(std::shared_ptr<Model> model,
                       std::shared_ptr<ForwardEngine> engine,
                       std::uint32_t context, cache::Identity identity,
-                      bool enable_mtp = true);
+                      bool enable_mtp = true,
+                      KvCacheMode kv_cache_mode = KvCacheMode::kFp8);
   ~ContinuationAdapter() override;
 
   [[nodiscard]] Session& GetSession(cache::Slot& slot);
@@ -119,6 +122,7 @@ private:
   std::shared_ptr<ForwardEngine> engine_;
   std::uint32_t context_;
   bool enable_mtp_{true};
+  KvCacheMode kv_cache_mode_{KvCacheMode::kFp8};
   std::vector<ContinuationComponent> components_;
   std::vector<cache::ComponentDescriptor> descriptors_;
   cache::Identity identity_;

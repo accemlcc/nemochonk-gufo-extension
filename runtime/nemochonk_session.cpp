@@ -17,8 +17,9 @@ namespace gufo::models::nemochonk {
 std::unique_ptr<Session> Session::Create(const Model& model,
                                          std::shared_ptr<ForwardEngine> engine,
                                          std::uint32_t max_ctx, bool enable_mtp,
-                                         std::string* error) {
-  auto st = SessionState::Create(model, max_ctx, error);
+                                         std::string* error,
+                                         KvCacheMode kv_mode) {
+  auto st = SessionState::Create(model, max_ctx, error, kv_mode);
   if (!st) return nullptr;
   return std::unique_ptr<Session>(
       new Session(model, std::move(engine), std::move(st), enable_mtp));

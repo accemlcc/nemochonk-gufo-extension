@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(
         stderr,
-        "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--bench|--profile|prompt] [max_new_tokens=64]\n"
+        "Usage: %s <model.gguf> [--quant bf16|q8|q4] [--kv-cache fp8|fp16] [--bench|--profile|prompt] [max_new_tokens=64]\n"
         "  --profile-long [--context 512..262144] [--attention baseline|topk|tiled|paired|wmma|all] [--wall-only] [--compare]\n"
         "  --mtp-replay PROMPT_TOKENS [--attention MODE] < transcript.i32\n",
         argv[0]);
@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
   const std::string model_path = argv[1];
   DenseQuantMode quant_mode = DenseQuantMode::kBf16;
   const char* quant_name = "bf16";
+  KvCacheMode kv_mode = KvCacheMode::kFp8;
   bool bench_mode = false;
   bool profile_mode = false;
   bool profile_long = false;
@@ -54,6 +55,17 @@ int main(int argc, char** argv) {
       } else {
         std::fprintf(stderr, "Unknown --quant: %s (expected bf16|q8|q4)\n",
                      q.c_str());
+        return 2;
+      }
+    } else if (a == "--kv-cache" && i + 1 < argc) {
+      const std::string kv = argv[++i];
+      if (kv == "fp8") {
+        kv_mode = KvCacheMode::kFp8;
+      } else if (kv == "fp16") {
+        kv_mode = KvCacheMode::kFp16;
+      } else {
+        std::fprintf(stderr, "Unknown --kv-cache: %s (expected fp8|fp16)\n",
+                     kv.c_str());
         return 2;
       }
     } else if (a == "--mtp-replay") {
@@ -132,9 +144,10 @@ int main(int argc, char** argv) {
   }
   const auto t1 = std::chrono::steady_clock::now();
   std::printf(
-      "Loaded %s (%.2f GiB, dense_quant=%s) in %.2f s | layers=%u (GDP=%u MQA=%u) mtp=%d\n",
+      "Loaded %s (%.2f GiB, dense_quant=%s, kv_cache=%s) in %.2f s | layers=%u (GDP=%u MQA=%u) mtp=%d\n",
       model_path.c_str(),
       double(model->weight_bytes()) / (1024.0 * 1024.0 * 1024.0), quant_name,
+      KvCacheModeName(kv_mode),
       std::chrono::duration<double>(t1 - t0).count(), model->config().n_layer,
       model->config().n_gdp_layers, model->config().n_mqa_layers,
       model->has_mtp() ? 1 : 0);
@@ -148,10 +161,12 @@ int main(int argc, char** argv) {
 
   if (profile_long || replay.prompt) {
     try {
-      if (replay.prompt) return replay.Run(*model, engine);
+      if (replay.prompt) return replay.Run(*model, engine, kv_mode);
       if (compare)
-        return probe::CompareLong(*model, engine, targets.front(), variant, !wall_only);
-      return probe::ProfileLong(*model, engine, targets, variant.c_str(), !wall_only);
+        return probe::CompareLong(*model, engine, targets.front(), variant,
+                                  !wall_only, kv_mode);
+      return probe::ProfileLong(*model, engine, targets, variant.c_str(),
+                                !wall_only, nullptr, kv_mode);
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "Profile failed: %s\n", ex.what());
       return 1;
@@ -164,7 +179,7 @@ int main(int argc, char** argv) {
   };
 
   if (profile_mode) {
-    auto state = SessionState::Create(*model, 4096, &err);
+    auto state = SessionState::Create(*model, 4096, &err, kv_mode);
     std::vector<float> logits;
     auto dump = [](const char* label, const ProfileBreakdown& p, int iters) {
       double tot = p.hc_norm_ms + p.gdp_gemm_ms + p.gdp_conv_rec_ms +
@@ -303,7 +318,7 @@ int main(int argc, char** argv) {
   if (bench_mode) {
     const auto eos = model->tokenizer().eos();
 
-    auto sess = Session::Create(*model, engine, 4096, true, &err);
+    auto sess = Session::Create(*model, engine, 4096, true, &err, kv_mode);
     if (!sess) {
       std::fprintf(stderr, "Session::Create failed: %s\n", err.c_str());
       return 1;
@@ -331,7 +346,8 @@ int main(int argc, char** argv) {
                 pp512_ms, 512000.0 / pp512_ms);
 
     // Also measure pure trunk pp512 (no MTP sync)
-    auto sess_nomtp = Session::Create(*model, engine, 4096, false, &err);
+    auto sess_nomtp =
+        Session::Create(*model, engine, 4096, false, &err, kv_mode);
     sess_nomtp->Reset();
     auto p0n = std::chrono::steady_clock::now();
     if (!sess_nomtp->Prompt(pp512, &err)) {
@@ -537,7 +553,7 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  auto state = SessionState::Create(*model, 4096, &err);
+  auto state = SessionState::Create(*model, 4096, &err, kv_mode);
   if (!state) {
     std::fprintf(stderr, "SessionState::Create failed: %s\n", err.c_str());
     return 1;

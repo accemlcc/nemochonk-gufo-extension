@@ -102,6 +102,20 @@
         "nemochonk"
       ],
       "help": "Attention implementation: baseline (default), or experimental topk, tiled, paired, wmma, all"
+    },
+    {
+      "name": "--kv-cache",
+      "type": "string",
+      "commands": [
+        "serve",
+        "prompt",
+        "chat",
+        "bench"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "KV and Lightning Indexer cache format: fp8 (default, native E4M3+UE8M0) or fp16"
     }
   ],
   "targets": {

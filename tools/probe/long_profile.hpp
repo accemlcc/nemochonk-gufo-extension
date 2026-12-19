@@ -73,7 +73,8 @@ inline std::vector<std::int32_t> SyntheticIds(const Model& model,
 inline void ClonePrefix(const Session& source, Session& dest) {
   const auto& from = source.raw_state();
   auto& to = dest.raw_state();
-  if (from.max_ctx != to.max_ctx || from.kv_arena_bytes != to.kv_arena_bytes ||
+  if (from.kv_cache_mode != to.kv_cache_mode || from.max_ctx != to.max_ctx ||
+      from.kv_arena_bytes != to.kv_arena_bytes ||
       from.gdp_arena_bytes != to.gdp_arena_bytes)
     throw std::runtime_error("incompatible comparison states");
   CheckHip(hipStreamSynchronize(source.stream()));
@@ -104,9 +105,21 @@ inline void CheckMtpCache(const Model& model, ForwardEngine& engine,
       throw std::runtime_error(error);
     if (state.mtp_pos != static_cast<unsigned>(n))
       throw std::runtime_error("MTP position mismatch");
+    if (state.kv_cache_mode == KvCacheMode::kFp8) {
+      const std::size_t kv_bytes = static_cast<std::size_t>(n) * kernels::kFp8KvRowBytes;
+      const std::size_t idx_bytes = static_cast<std::size_t>(n) * kernels::kFp8IdxRowBytes;
+      std::vector<std::uint8_t> rows(kv_bytes + idx_bytes);
+      CheckHip(hipMemcpy(rows.data(), state.mtp_kv_cache_fp8, kv_bytes,
+                         hipMemcpyDeviceToHost));
+      CheckHip(hipMemset(state.mtp_kv_cache_fp8, 0xff, kv_bytes));
+      CheckHip(hipMemcpy(rows.data() + kv_bytes, state.mtp_idx_k_cache_fp8,
+                         idx_bytes, hipMemcpyDeviceToHost));
+      CheckHip(hipMemset(state.mtp_idx_k_cache_fp8, 0xff, idx_bytes));
+      return rows;
+    }
     const std::size_t stride = 2u * cfg.head_dim + cfg.indexer_head_size;
-    std::vector<std::uint16_t> rows(n * stride);
-    auto* dst = rows.data();
+    std::vector<std::uint8_t> rows(n * stride * sizeof(std::uint16_t));
+    auto* dst = reinterpret_cast<std::uint16_t*>(rows.data());
     const auto append = [&](std::uint16_t* src, std::size_t width) {
       CheckHip(hipMemcpy(dst, src, n * width * sizeof(*src),
                          hipMemcpyDeviceToHost));
@@ -128,13 +141,14 @@ inline void CheckMtpCache(const Model& model, ForwardEngine& engine,
 inline int ProfileLong(const Model& model,
                        std::shared_ptr<ForwardEngine> engine,
                        const std::vector<int>& targets, const char* variant,
-                       bool trace, const Session* prefix = nullptr) {
+                       bool trace, const Session* prefix = nullptr,
+                       KvCacheMode kv_mode = KvCacheMode::kFp8) {
   if (!model.has_mtp())
     throw std::runtime_error("embedded MTP required");
   std::string error;
   Timeline timeline;
-  auto session =
-      Session::Create(model, engine, targets.back() + 128, true, &error);
+  auto session = Session::Create(model, engine, targets.back() + 128, true,
+                                 &error, kv_mode);
   if (!session)
     throw std::runtime_error(error);
 
@@ -297,10 +311,12 @@ inline int ProfileLong(const Model& model,
 
 inline int CompareLong(const Model& model,
                        std::shared_ptr<ForwardEngine> seed_engine, int target,
-                       const std::string& seed, bool trace) {
+                       const std::string& seed, bool trace,
+                       KvCacheMode kv_mode = KvCacheMode::kFp8) {
   std::string error;
   const int capacity = target + 128;
-  auto prefix = Session::Create(model, seed_engine, capacity, true, &error);
+  auto prefix =
+      Session::Create(model, seed_engine, capacity, true, &error, kv_mode);
   if (!prefix || !model.has_mtp())
     throw std::runtime_error("comparison requires MTP session: " + error);
   const auto ids = SyntheticIds(model, capacity);
@@ -325,7 +341,7 @@ inline int CompareLong(const Model& model,
       if (!engine)
         throw std::runtime_error(error);
       ProfileLong(model, engine, {target}, name, trace && pass == 0,
-                  count ? prefix.get() : nullptr);
+                  count ? prefix.get() : nullptr, kv_mode);
     }
     std::reverse(modes.begin(), modes.end());
   }

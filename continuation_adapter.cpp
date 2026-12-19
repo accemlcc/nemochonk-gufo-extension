@@ -164,11 +164,13 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                                          std::shared_ptr<ForwardEngine> engine,
                                          std::uint32_t context,
                                          cache::Identity identity,
-                                         bool enable_mtp)
+                                         bool enable_mtp,
+                                         KvCacheMode kv_cache_mode)
     : model_(std::move(model)),
       engine_(std::move(engine)),
       context_(context),
       enable_mtp_(enable_mtp && model_ && model_->has_mtp()),
+      kv_cache_mode_(kv_cache_mode),
       identity_(std::move(identity)) {
   if (!model_ || !engine_ || identity_.empty() || context < 2) {
     throw std::invalid_argument("invalid nemochonk adapter configuration");
@@ -178,7 +180,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   const auto add = [&](ContinuationPart part, std::uint32_t mqa_idx,
                        cache::ComponentDescriptor d) {
     d.id = {static_cast<std::uint32_t>(components_.size() + 1)};
-    d.layout_version = 1;
+    d.layout_version = (kv_cache_mode_ == KvCacheMode::kFp8) ? 2u : 1u;
     components_.push_back({d, part, mqa_idx});
   };
 
@@ -188,45 +190,72 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
        .row_bytes = sizeof(std::int32_t),
        .rows_per_chunk = kTokenChunkRows});
 
-  const std::size_t kv_row_bytes =
-      static_cast<std::size_t>(cfg.head_dim) * sizeof(std::uint16_t);
-  const std::size_t idx_row_bytes =
-      static_cast<std::size_t>(cfg.indexer_head_size) * sizeof(std::uint16_t);
+  if (kv_cache_mode_ == KvCacheMode::kFp8) {
+    for (std::uint32_t m = 0; m < cfg.n_mqa_layers; ++m) {
+      add(ContinuationPart::kMqaKvRows, m,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kernels::kFp8KvRowBytes,
+           .rows_per_chunk = kKvChunkRows});
+      add(ContinuationPart::kMqaIdxKRows, m,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kernels::kFp8IdxRowBytes,
+           .rows_per_chunk = kKvChunkRows});
+    }
+    if (enable_mtp_) {
+      add(ContinuationPart::kMtpKvRows, 0,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kernels::kFp8KvRowBytes,
+           .rows_per_chunk = kKvChunkRows});
+      add(ContinuationPart::kMtpIdxKRows, 0,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kernels::kFp8IdxRowBytes,
+           .rows_per_chunk = kKvChunkRows});
+    }
+  } else {
+    const std::size_t kv_row_bytes =
+        static_cast<std::size_t>(cfg.head_dim) * sizeof(std::uint16_t);
+    const std::size_t idx_row_bytes =
+        static_cast<std::size_t>(cfg.indexer_head_size) * sizeof(std::uint16_t);
 
-  for (std::uint32_t m = 0; m < cfg.n_mqa_layers; ++m) {
-    add(ContinuationPart::kMqaKRows, m,
-        {.id = {},
-         .kind = cache::ComponentKind::kAppendRows,
-         .row_bytes = kv_row_bytes,
-         .rows_per_chunk = kKvChunkRows});
-    add(ContinuationPart::kMqaVRows, m,
-        {.id = {},
-         .kind = cache::ComponentKind::kAppendRows,
-         .row_bytes = kv_row_bytes,
-         .rows_per_chunk = kKvChunkRows});
-    add(ContinuationPart::kMqaIdxKRows, m,
-        {.id = {},
-         .kind = cache::ComponentKind::kAppendRows,
-         .row_bytes = idx_row_bytes,
-         .rows_per_chunk = kKvChunkRows});
-  }
+    for (std::uint32_t m = 0; m < cfg.n_mqa_layers; ++m) {
+      add(ContinuationPart::kMqaKRows, m,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kv_row_bytes,
+           .rows_per_chunk = kKvChunkRows});
+      add(ContinuationPart::kMqaVRows, m,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kv_row_bytes,
+           .rows_per_chunk = kKvChunkRows});
+      add(ContinuationPart::kMqaIdxKRows, m,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = idx_row_bytes,
+           .rows_per_chunk = kKvChunkRows});
+    }
 
-  if (enable_mtp_) {
-    add(ContinuationPart::kMtpKRows, 0,
-        {.id = {},
-         .kind = cache::ComponentKind::kAppendRows,
-         .row_bytes = kv_row_bytes,
-         .rows_per_chunk = kKvChunkRows});
-    add(ContinuationPart::kMtpVRows, 0,
-        {.id = {},
-         .kind = cache::ComponentKind::kAppendRows,
-         .row_bytes = kv_row_bytes,
-         .rows_per_chunk = kKvChunkRows});
-    add(ContinuationPart::kMtpIdxKRows, 0,
-        {.id = {},
-         .kind = cache::ComponentKind::kAppendRows,
-         .row_bytes = idx_row_bytes,
-         .rows_per_chunk = kKvChunkRows});
+    if (enable_mtp_) {
+      add(ContinuationPart::kMtpKRows, 0,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kv_row_bytes,
+           .rows_per_chunk = kKvChunkRows});
+      add(ContinuationPart::kMtpVRows, 0,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = kv_row_bytes,
+           .rows_per_chunk = kKvChunkRows});
+      add(ContinuationPart::kMtpIdxKRows, 0,
+          {.id = {},
+           .kind = cache::ComponentKind::kAppendRows,
+           .row_bytes = idx_row_bytes,
+           .rows_per_chunk = kKvChunkRows});
+    }
   }
 
   const std::size_t conv_bytes = Align256(
@@ -259,7 +288,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
     }
   };
-  put(1);  // Component layout version 1
+  put(kv_cache_mode_ == KvCacheMode::kFp8 ? 2u : 1u);  // Component layout version
   put(enable_mtp_ ? 1u : 0u);
   put(context);
 }
@@ -330,7 +359,8 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
   std::string error;
   auto session =
-      Session::Create(*model_, engine_, context_, enable_mtp_, &error);
+      Session::Create(*model_, engine_, context_, enable_mtp_, &error,
+                      kv_cache_mode_);
   if (!session) throw std::runtime_error(error);
   return std::make_unique<State>(*this, guard, std::move(session));
 }
@@ -369,14 +399,22 @@ void* ContinuationAdapter::RowBasePtr(State& state,
       return raw.k_cache[c.mqa_index];
     case ContinuationPart::kMqaVRows:
       return raw.v_cache[c.mqa_index];
+    case ContinuationPart::kMqaKvRows:
+      return raw.kv_cache_fp8[c.mqa_index];
     case ContinuationPart::kMqaIdxKRows:
-      return raw.idx_k_cache[c.mqa_index];
+      return (kv_cache_mode_ == KvCacheMode::kFp8)
+                 ? static_cast<void*>(raw.idx_k_cache_fp8[c.mqa_index])
+                 : static_cast<void*>(raw.idx_k_cache[c.mqa_index]);
     case ContinuationPart::kMtpKRows:
       return raw.mtp_k_cache;
     case ContinuationPart::kMtpVRows:
       return raw.mtp_v_cache;
+    case ContinuationPart::kMtpKvRows:
+      return raw.mtp_kv_cache_fp8;
     case ContinuationPart::kMtpIdxKRows:
-      return raw.mtp_idx_k_cache;
+      return (kv_cache_mode_ == KvCacheMode::kFp8)
+                 ? static_cast<void*>(raw.mtp_idx_k_cache_fp8)
+                 : static_cast<void*>(raw.mtp_idx_k_cache);
     default:
       return nullptr;
   }
@@ -392,14 +430,22 @@ const void* ContinuationAdapter::RowBasePtr(
       return raw.k_cache[c.mqa_index];
     case ContinuationPart::kMqaVRows:
       return raw.v_cache[c.mqa_index];
+    case ContinuationPart::kMqaKvRows:
+      return raw.kv_cache_fp8[c.mqa_index];
     case ContinuationPart::kMqaIdxKRows:
-      return raw.idx_k_cache[c.mqa_index];
+      return (kv_cache_mode_ == KvCacheMode::kFp8)
+                 ? static_cast<const void*>(raw.idx_k_cache_fp8[c.mqa_index])
+                 : static_cast<const void*>(raw.idx_k_cache[c.mqa_index]);
     case ContinuationPart::kMtpKRows:
       return raw.mtp_k_cache;
     case ContinuationPart::kMtpVRows:
       return raw.mtp_v_cache;
+    case ContinuationPart::kMtpKvRows:
+      return raw.mtp_kv_cache_fp8;
     case ContinuationPart::kMtpIdxKRows:
-      return raw.mtp_idx_k_cache;
+      return (kv_cache_mode_ == KvCacheMode::kFp8)
+                 ? static_cast<const void*>(raw.mtp_idx_k_cache_fp8)
+                 : static_cast<const void*>(raw.mtp_idx_k_cache);
     default:
       return nullptr;
   }

@@ -28,7 +28,8 @@ struct Replay {
     return ids.size() > static_cast<std::size_t>(prompt) && ids.size() <= limit;
   }
 
-  int Run(const Model& model, std::shared_ptr<ForwardEngine> engine) const {
+  int Run(const Model& model, std::shared_ptr<ForwardEngine> engine,
+          KvCacheMode kv_mode = KvCacheMode::kFp8) const {
     if (!model.has_mtp())
       throw std::runtime_error("embedded MTP required");
     for (const auto id : ids)
@@ -39,9 +40,11 @@ struct Replay {
     const auto check = [&](bool ok) {
       if (!ok) throw std::runtime_error(error);
     };
-    auto seed = Session::Create(model, engine, ids.size(), true, &error);
+    auto seed =
+        Session::Create(model, engine, ids.size(), true, &error, kv_mode);
     if (!seed) throw std::runtime_error(error);
-    auto session = Session::Create(model, engine, ids.size(), true, &error);
+    auto session =
+        Session::Create(model, engine, ids.size(), true, &error, kv_mode);
     if (!session) throw std::runtime_error(error);
     check(seed->Prompt(std::span(ids).first(prompt), &error));
 

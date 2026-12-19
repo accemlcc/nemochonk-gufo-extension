@@ -280,6 +280,9 @@ bool LaunchGdpGateRmsNorm(float* out, const float* gate, const float* ssm_norm,
 
 // ---------------- MQA + Lightning Indexer ----------------
 
+constexpr std::size_t kFp8KvRowBytes = 528;   // 256B K + 256B V (E4M3) + 16B float4 UE8M0 scales
+constexpr std::size_t kFp8IdxRowBytes = 132;  // 128B K_idx (E4M3) + 4B float UE8M0 scale
+
 // Appends K/V [n_tokens, head_dim] F32 into BF16/FP16 cache at positions [pos0 .. pos0+n_tokens-1].
 // Cache layout: [max_ctx, head_dim] stored as FP16 (__half / uint16_t).
 bool LaunchKvCacheAppendFp16(const float* k_in, const float* v_in,
@@ -287,10 +290,20 @@ bool LaunchKvCacheAppendFp16(const float* k_in, const float* v_in,
                              int pos0, int n_tokens, int head_dim,
                              hipStream_t stream);
 
+// Appends K/V [n_tokens, 256] F32 into native Mistral 5 FP8 cache (528 B/tok).
+bool LaunchKvCacheAppendFp8(const float* k_in, const float* v_in,
+                            std::uint8_t* kv_cache, int pos0, int n_tokens,
+                            int head_dim, hipStream_t stream);
+
 // Appends Indexer K [n_tokens, idx_dim] F32 into FP16 cache at [pos0 .. pos0+n_tokens-1].
 bool LaunchIdxCacheAppendFp16(const float* k_idx, std::uint16_t* idx_k_cache,
                               int pos0, int n_tokens, int idx_dim,
                               hipStream_t stream);
+
+// Appends Indexer K [n_tokens, 128] F32 into native Mistral 5 FP8 cache (132 B/tok).
+bool LaunchIdxCacheAppendFp8(const float* k_idx, std::uint8_t* idx_k_cache,
+                             int pos0, int n_tokens, int idx_dim,
+                             hipStream_t stream);
 
 struct RadixScratch {
   static constexpr int kBlocks = 40;
@@ -303,6 +316,10 @@ bool LaunchIndexerScores(const float* q, const float* weights,
                          const std::uint16_t* keys, float* scores, int pos0,
                          int n, int heads, int dim, int stride,
                          hipStream_t stream, bool tiled = false);
+bool LaunchIndexerScoresFp8(const float* q, const float* weights,
+                            const std::uint8_t* keys_fp8, float* scores,
+                            int pos0, int n, int heads, int dim, int stride,
+                            hipStream_t stream, bool tiled = false);
 // scratch, if supplied, must have one entry per query row on this stream.
 bool LaunchIndexerSelect(const float* scores, std::int32_t* indices, int pos0,
                          int n, int top_k, int stride, hipStream_t stream,
@@ -339,6 +356,13 @@ bool LaunchMqaAttention(const float* q, const std::uint16_t* k_cache,
                         float scale, hipStream_t stream, bool paired = false,
                         MqaSplitScratch* split_scratch = nullptr,
                         bool wmma_mqa = false);
+
+bool LaunchMqaAttentionFp8(const float* q, const std::uint8_t* kv_cache,
+                           const std::int32_t* topk_indices, float* out,
+                           int pos0, int n_tokens, int n_heads, int head_dim,
+                           int top_k, float scale, hipStream_t stream,
+                           MqaSplitScratch* split_scratch = nullptr,
+                           bool wmma_mqa = false);
 
 // ---------------- Latent MoE (512 MXFP4 experts, top-10) ----------------
 

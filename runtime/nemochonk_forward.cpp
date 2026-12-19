@@ -68,49 +68,88 @@ SessionState::~SessionState() {
 
 std::unique_ptr<SessionState> SessionState::Create(const Model& model,
                                                    std::uint32_t max_ctx,
-                                                   std::string* error) {
+                                                   std::string* error,
+                                                   KvCacheMode kv_mode) {
   const auto& cfg = model.config();
   auto st = std::make_unique<SessionState>();
+  st->kv_cache_mode = kv_mode;
   st->max_ctx = max_ctx;
 
   const std::uint32_t total_mqa = cfg.n_mqa_layers + (model.has_mtp() ? 1u : 0u);
-  const std::size_t kv_layer_bytes =
-      Align256(static_cast<std::size_t>(max_ctx) * cfg.head_dim *
-               sizeof(std::uint16_t));
-  const std::size_t idx_layer_bytes =
-      Align256(static_cast<std::size_t>(max_ctx) * cfg.indexer_head_size *
-               sizeof(std::uint16_t));
   const std::size_t last_h_bytes = Align256(cfg.d_model * sizeof(float));
 
-  st->kv_arena_bytes =
-      total_mqa * (2u * kv_layer_bytes + idx_layer_bytes) + last_h_bytes;
-  if (gufo::hip::AllocateDevice(&st->kv_arena, st->kv_arena_bytes) !=
-      hipSuccess) {
-    if (error) *error = "nemochonk: hipMalloc failed for KV/Indexer arena";
-    return nullptr;
-  }
+  if (kv_mode == KvCacheMode::kFp8) {
+    if (cfg.head_dim != 256u || cfg.indexer_head_size != 128u) {
+      if (error) {
+        *error = "nemochonk: FP8 KV cache requires head_dim=256 and indexer_head_size=128";
+      }
+      return nullptr;
+    }
+    const std::size_t kv_layer_bytes =
+        Align256(static_cast<std::size_t>(max_ctx) * kernels::kFp8KvRowBytes);
+    const std::size_t idx_layer_bytes =
+        Align256(static_cast<std::size_t>(max_ctx) * kernels::kFp8IdxRowBytes);
+    st->kv_arena_bytes =
+        total_mqa * (kv_layer_bytes + idx_layer_bytes) + last_h_bytes;
+    if (gufo::hip::AllocateDevice(&st->kv_arena, st->kv_arena_bytes) !=
+        hipSuccess) {
+      if (error) *error = "nemochonk: hipMalloc failed for FP8 KV/Indexer arena";
+      return nullptr;
+    }
+    auto* p = static_cast<std::uint8_t*>(st->kv_arena);
+    st->kv_cache_fp8.resize(cfg.n_mqa_layers);
+    st->idx_k_cache_fp8.resize(cfg.n_mqa_layers);
+    for (std::uint32_t i = 0; i < cfg.n_mqa_layers; ++i) {
+      st->kv_cache_fp8[i] = p;
+      p += kv_layer_bytes;
+      st->idx_k_cache_fp8[i] = p;
+      p += idx_layer_bytes;
+    }
+    if (model.has_mtp()) {
+      st->mtp_kv_cache_fp8 = p;
+      p += kv_layer_bytes;
+      st->mtp_idx_k_cache_fp8 = p;
+      p += idx_layer_bytes;
+    }
+    st->last_hidden = reinterpret_cast<float*>(p);
+  } else {
+    const std::size_t kv_layer_bytes =
+        Align256(static_cast<std::size_t>(max_ctx) * cfg.head_dim *
+                 sizeof(std::uint16_t));
+    const std::size_t idx_layer_bytes =
+        Align256(static_cast<std::size_t>(max_ctx) * cfg.indexer_head_size *
+                 sizeof(std::uint16_t));
 
-  auto* p = static_cast<std::uint8_t*>(st->kv_arena);
-  st->k_cache.resize(cfg.n_mqa_layers);
-  st->v_cache.resize(cfg.n_mqa_layers);
-  st->idx_k_cache.resize(cfg.n_mqa_layers);
-  for (std::uint32_t i = 0; i < cfg.n_mqa_layers; ++i) {
-    st->k_cache[i] = reinterpret_cast<std::uint16_t*>(p);
-    p += kv_layer_bytes;
-    st->v_cache[i] = reinterpret_cast<std::uint16_t*>(p);
-    p += kv_layer_bytes;
-    st->idx_k_cache[i] = reinterpret_cast<std::uint16_t*>(p);
-    p += idx_layer_bytes;
+    st->kv_arena_bytes =
+        total_mqa * (2u * kv_layer_bytes + idx_layer_bytes) + last_h_bytes;
+    if (gufo::hip::AllocateDevice(&st->kv_arena, st->kv_arena_bytes) !=
+        hipSuccess) {
+      if (error) *error = "nemochonk: hipMalloc failed for KV/Indexer arena";
+      return nullptr;
+    }
+
+    auto* p = static_cast<std::uint8_t*>(st->kv_arena);
+    st->k_cache.resize(cfg.n_mqa_layers);
+    st->v_cache.resize(cfg.n_mqa_layers);
+    st->idx_k_cache.resize(cfg.n_mqa_layers);
+    for (std::uint32_t i = 0; i < cfg.n_mqa_layers; ++i) {
+      st->k_cache[i] = reinterpret_cast<std::uint16_t*>(p);
+      p += kv_layer_bytes;
+      st->v_cache[i] = reinterpret_cast<std::uint16_t*>(p);
+      p += kv_layer_bytes;
+      st->idx_k_cache[i] = reinterpret_cast<std::uint16_t*>(p);
+      p += idx_layer_bytes;
+    }
+    if (model.has_mtp()) {
+      st->mtp_k_cache = reinterpret_cast<std::uint16_t*>(p);
+      p += kv_layer_bytes;
+      st->mtp_v_cache = reinterpret_cast<std::uint16_t*>(p);
+      p += kv_layer_bytes;
+      st->mtp_idx_k_cache = reinterpret_cast<std::uint16_t*>(p);
+      p += idx_layer_bytes;
+    }
+    st->last_hidden = reinterpret_cast<float*>(p);
   }
-  if (model.has_mtp()) {
-    st->mtp_k_cache = reinterpret_cast<std::uint16_t*>(p);
-    p += kv_layer_bytes;
-    st->mtp_v_cache = reinterpret_cast<std::uint16_t*>(p);
-    p += kv_layer_bytes;
-    st->mtp_idx_k_cache = reinterpret_cast<std::uint16_t*>(p);
-    p += idx_layer_bytes;
-  }
-  st->last_hidden = reinterpret_cast<float*>(p);
 
   const std::size_t conv_bytes = Align256(
       static_cast<std::size_t>(cfg.ssm_conv_kernel - 1) * cfg.GdpChannels() *
@@ -348,8 +387,7 @@ bool ForwardEngine::RunDensePrefill(kernels::DenseWeight w, const float* x,
 }
 
 bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
-                                std::uint16_t* k_cache, std::uint16_t* v_cache,
-                                std::uint16_t* idx_k_cache, float* d_out,
+                                const MqaCacheView& cache, float* d_out,
                                 int pos0, int n_tokens, std::string* error) {
   const auto& cfg = model_.config();
   const int D = static_cast<int>(cfg.d_model);
@@ -410,8 +448,13 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
       return false;
     }
   }
-  if (!kernels::LaunchKvCacheAppendFp16(d_k_, d_v_, k_cache, v_cache, pos0,
-                                        n_tokens, kv_dim, stream_)) {
+  const bool kv_ok =
+      cache.fp8 ? kernels::LaunchKvCacheAppendFp8(d_k_, d_v_, cache.kv8, pos0,
+                                                  n_tokens, kv_dim, stream_)
+                : kernels::LaunchKvCacheAppendFp16(d_k_, d_v_, cache.k16,
+                                                   cache.v16, pos0, n_tokens,
+                                                   kv_dim, stream_);
+  if (!kv_ok) {
     if (error) *error = "nemochonk: MQA QKV/cache append failed";
     return false;
   }
@@ -420,8 +463,11 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
   if (!kernels::LaunchLayerNorm(d_idx_k_, L.idx_k_norm, L.idx_k_norm_b,
                                 d_idx_k_, n_tokens, idx_d, cfg.ln_eps,
                                 stream_) ||
-      !kernels::LaunchIdxCacheAppendFp16(d_idx_k_, idx_k_cache, pos0, n_tokens,
-                                         idx_d, stream_)) {
+      !(cache.fp8 ? kernels::LaunchIdxCacheAppendFp8(d_idx_k_, cache.idx8, pos0,
+                                                     n_tokens, idx_d, stream_)
+                  : kernels::LaunchIdxCacheAppendFp16(
+                        d_idx_k_, cache.idx16, pos0, n_tokens, idx_d,
+                        stream_))) {
     if (error) *error = "nemochonk: Indexer K update failed";
     return false;
   }
@@ -445,11 +491,19 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
     for (int t0 = 0; t0 < n_tokens; t0 += kMaxIdxScoreBatch) {
       const int batch = std::min(kMaxIdxScoreBatch, n_tokens - t0);
       if (trace_) trace_->Record(AttentionTrace::Mark::kStart, stream_);
-      if (!kernels::LaunchIndexerScores(
-              d_idx_q_ + static_cast<std::size_t>(t0) * idx_h * idx_d,
-              d_idx_w_ + static_cast<std::size_t>(t0) * idx_h, idx_k_cache,
-              d_idx_scores_, pos0 + t0, batch, idx_h, idx_d, total_kv,
-              stream_, attention_.tiled_scores)) {
+      const bool score_ok =
+          cache.fp8
+              ? kernels::LaunchIndexerScoresFp8(
+                    d_idx_q_ + static_cast<std::size_t>(t0) * idx_h * idx_d,
+                    d_idx_w_ + static_cast<std::size_t>(t0) * idx_h, cache.idx8,
+                    d_idx_scores_, pos0 + t0, batch, idx_h, idx_d, total_kv,
+                    stream_, attention_.tiled_scores)
+              : kernels::LaunchIndexerScores(
+                    d_idx_q_ + static_cast<std::size_t>(t0) * idx_h * idx_d,
+                    d_idx_w_ + static_cast<std::size_t>(t0) * idx_h,
+                    cache.idx16, d_idx_scores_, pos0 + t0, batch, idx_h, idx_d,
+                    total_kv, stream_, attention_.tiled_scores);
+      if (!score_ok) {
         if (error) *error = "nemochonk: indexer scoring failed";
         return false;
       }
@@ -470,11 +524,17 @@ bool ForwardEngine::RunMqaBlock(const LayerWeights& L, const float* d_x_norm,
   if (trace_) trace_->Record(AttentionTrace::Mark::kStart, stream_);
   const bool paired = attention_.paired_mqa &&
                       (!attention_.paired_prefill_only || n_tokens > kMaxVerifyTokens);
-  if (!kernels::LaunchMqaAttention(d_q_, k_cache, v_cache, topk_ptr, d_ffn_mid_,
-                                   pos0, n_tokens,
-                                   static_cast<int>(cfg.n_head), kv_dim, top_k,
-                                   scale, stream_, paired,
-                                   &mqa_split_scratch_, attention_.wmma_mqa)) {
+  const bool attn_ok =
+      cache.fp8 ? kernels::LaunchMqaAttentionFp8(
+                      d_q_, cache.kv8, topk_ptr, d_ffn_mid_, pos0, n_tokens,
+                      static_cast<int>(cfg.n_head), kv_dim, top_k, scale,
+                      stream_, &mqa_split_scratch_, attention_.wmma_mqa)
+                : kernels::LaunchMqaAttention(
+                      d_q_, cache.k16, cache.v16, topk_ptr, d_ffn_mid_, pos0,
+                      n_tokens, static_cast<int>(cfg.n_head), kv_dim, top_k,
+                      scale, stream_, paired, &mqa_split_scratch_,
+                      attention_.wmma_mqa);
+  if (!attn_ok) {
     if (error) *error = "nemochonk: MQA attention failed";
     return false;
   }
@@ -868,9 +928,17 @@ bool ForwardEngine::RunChunk(SessionState* state,
       }
     } else {
       const int mslot = cfg.mqa_slot[il];
+      const bool fp8 = (state->kv_cache_mode == KvCacheMode::kFp8);
+      const MqaCacheView cv =
+          fp8 ? MqaCacheView{.fp8 = true,
+                             .kv8 = state->kv_cache_fp8[mslot],
+                             .idx8 = state->idx_k_cache_fp8[mslot]}
+              : MqaCacheView{.fp8 = false,
+                             .k16 = state->k_cache[mslot],
+                             .v16 = state->v_cache[mslot],
+                             .idx16 = state->idx_k_cache[mslot]};
       ScopedGpuTimer tm(prof_ ? &prof_->mqa_attn_ms : nullptr, stream_);
-      if (!RunMqaBlock(L, d_cur_, state->k_cache[mslot], state->v_cache[mslot],
-                       state->idx_k_cache[mslot], d_upd_, pos0, N, error)) {
+      if (!RunMqaBlock(L, d_cur_, cv, d_upd_, pos0, N, error)) {
         return false;
       }
     }
@@ -1123,14 +1191,22 @@ bool ForwardEngine::ForwardMtp(SessionState* state,
     return true;
   };
 
+  const MqaCacheView mtp_cv =
+      (state->kv_cache_mode == KvCacheMode::kFp8)
+          ? MqaCacheView{.fp8 = true,
+                         .kv8 = state->mtp_kv_cache_fp8,
+                         .idx8 = state->mtp_idx_k_cache_fp8}
+          : MqaCacheView{.fp8 = false,
+                         .k16 = state->mtp_k_cache,
+                         .v16 = state->mtp_v_cache,
+                         .idx16 = state->mtp_idx_k_cache};
   if (!kernels::LaunchMtpConcatNorms(d_cur_, L.enorm, d_h_in, L.hnorm,
                                      d_mtp_concat_, N, D, cfg.rms_eps,
                                      stream_) ||
       !RunDensePrefill(L.eh_proj, d_mtp_concat_, d_mtp_x_, N, 2 * D, D, false) ||
       !kernels::LaunchRmsNorm(d_mtp_x_, L.attn_norm, d_cur_, N, D, cfg.rms_eps,
                               stream_) ||
-      !RunMqaBlock(L, d_cur_, state->mtp_k_cache, state->mtp_v_cache,
-                   state->mtp_idx_k_cache, cache_only ? nullptr : d_upd_,
+      !RunMqaBlock(L, d_cur_, mtp_cv, cache_only ? nullptr : d_upd_,
                    static_cast<int>(state->mtp_pos), N, error)) {
     if (error && error->empty()) *error = "nemochonk: MTP cache update failed";
     return false;
@@ -1217,6 +1293,15 @@ bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
     return false;
   }
 
+  const MqaCacheView mtp_cv =
+      (state->kv_cache_mode == KvCacheMode::kFp8)
+          ? MqaCacheView{.fp8 = true,
+                         .kv8 = state->mtp_kv_cache_fp8,
+                         .idx8 = state->mtp_idx_k_cache_fp8}
+          : MqaCacheView{.fp8 = false,
+                         .k16 = state->mtp_k_cache,
+                         .v16 = state->mtp_v_cache,
+                         .idx16 = state->mtp_idx_k_cache};
   if (hipMemcpyAsync(d_tokens_, &token, sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess ||
       !kernels::LaunchEmbedGatherBf16(model_.tok_embd(), d_tokens_, d_cur_, 1,
@@ -1230,8 +1315,7 @@ bool ForwardEngine::ForwardMtpGreedy(SessionState* state, std::int32_t token,
                                   false, stream_) ||
       !kernels::LaunchRmsNorm(d_mtp_x_, L.attn_norm, d_cur_, 1, D, cfg.rms_eps,
                               stream_) ||
-      !RunMqaBlock(L, d_cur_, state->mtp_k_cache, state->mtp_v_cache,
-                   state->mtp_idx_k_cache, d_upd_,
+      !RunMqaBlock(L, d_cur_, mtp_cv, d_upd_,
                    static_cast<int>(state->mtp_pos), 1, error) ||
       !kernels::LaunchAddF32(d_mtp_x_, d_upd_, d_mtp_res_, D, stream_) ||
       !kernels::LaunchRmsNorm(d_mtp_res_, L.ffn_norm, d_cur_, 1, D, cfg.rms_eps,

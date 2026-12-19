@@ -1655,6 +1655,411 @@ void TestMqaWmmaAndSplitKV(std::mt19937& rng) {
   CHECK_HIP(hipFree(d_vc));
 }
 
+float HostUe8m0Scale(float amax, float floor_v) {
+  const float a = std::max(amax, floor_v);
+  const float raw = a * (1.0f / 448.0f);
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &raw, 4);
+  bits = (bits + 0x007FFFFFu) & 0x7F800000u;
+  float sc = 0.0f;
+  std::memcpy(&sc, &bits, 4);
+  return sc;
+}
+
+std::uint8_t HostF32ToE4m3(float x) {
+  const float clamped = std::min(std::max(x, -448.0f), 448.0f);
+  std::uint32_t u = 0;
+  std::memcpy(&u, &clamped, 4);
+  const std::uint32_t sign = (u >> 24) & 0x80u;
+  const std::uint32_t mag = u & 0x7FFFFFFFu;
+  if (mag < 0x3C800000u) {
+    float mag_f = 0.0f;
+    std::memcpy(&mag_f, &mag, 4);
+    return static_cast<std::uint8_t>(
+        sign | static_cast<std::uint32_t>(std::rint(mag_f * 512.0f)));
+  }
+  const std::uint32_t rounded =
+      (mag + 0x7FFFFu + ((mag >> 20) & 1u)) & 0xFFF00000u;
+  return static_cast<std::uint8_t>(sign | ((rounded - (120u << 23)) >> 20));
+}
+
+float HostE4m3ToF32(std::uint8_t c) {
+  const std::uint32_t mag = c & 0x7Fu;
+  const std::uint32_t sign = (static_cast<std::uint32_t>(c) & 0x80u) << 24;
+  const std::uint32_t normal = (mag << 20) + (120u << 23);
+  const float sub_f = static_cast<float>(mag) * 0.001953125f;
+  std::uint32_t sub = 0;
+  std::memcpy(&sub, &sub_f, 4);
+  const std::uint32_t out = sign | ((mag >> 3) ? normal : sub);
+  float f = 0.0f;
+  std::memcpy(&f, &out, 4);
+  return f;
+}
+
+void TestFp8KvAndIndexer(std::mt19937& rng) {
+  std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+  // 1. Exact byte-for-byte append test incl. zeros, negatives, and scale exponents 94..135.
+  {
+    constexpr int n_rows = 16;
+    std::vector<float> k(n_rows * 256, 0.0f), v(n_rows * 256, 0.0f),
+        ki(n_rows * 128, 0.0f);
+    for (int r = 1; r < n_rows; ++r) {
+      for (int i = 0; i < 256; ++i) {
+        k[r * 256 + i] = dist(rng);
+        v[r * 256 + i] = dist(rng);
+      }
+      for (int i = 0; i < 128; ++i) ki[r * 128 + i] = dist(rng);
+    }
+    // Row 1: purely negative values.
+    for (int i = 0; i < 256; ++i) {
+      k[256 + i] = -std::fabs(k[256 + i]) - 1e-3f;
+      v[256 + i] = -std::fabs(v[256 + i]) - 1e-3f;
+    }
+    for (int i = 0; i < 128; ++i) ki[128 + i] = -std::fabs(ki[128 + i]) - 1e-3f;
+    // Rows 2..7: force UE8M0 exponents {94, 95, 104, 105, 134, 135}.
+    // For e=135 (sc=256), use 58000 (> 448*128=57344, yet quantized 57344 < FP16 max 65504).
+    const int exps[6] = {94, 95, 104, 105, 134, 135};
+    for (int e_i = 0; e_i < 6; ++e_i) {
+      const int r = 2 + e_i;
+      const float peak = (exps[e_i] == 135)
+                             ? 58000.0f
+                             : (448.0f * std::ldexp(1.0f, exps[e_i] - 127));
+      std::fill(k.begin() + r * 256, k.begin() + (r + 1) * 256, 0.0f);
+      std::fill(v.begin() + r * 256, v.begin() + (r + 1) * 256, 0.0f);
+      std::fill(ki.begin() + r * 128, ki.begin() + (r + 1) * 128, 0.0f);
+      k[r * 256 + 0] = peak;
+      k[r * 256 + 128] = -peak;
+      v[r * 256 + 0] = peak * 0.5f;
+      v[r * 256 + 128] = -peak * 0.5f;
+      ki[r * 128 + 0] = peak;
+      // Add small subnormal values inside the same group.
+      k[r * 256 + 1] = peak * 0.001f;
+      v[r * 256 + 1] = -peak * 0.001f;
+      ki[r * 128 + 1] = peak * 0.001f;
+    }
+
+    auto* d_k = ToDev(k);
+    auto* d_v = ToDev(v);
+    auto* d_ki = ToDev(ki);
+    auto* d_kv8 = DevAlloc<std::uint8_t>(n_rows * kFp8KvRowBytes);
+    auto* d_ki8 = DevAlloc<std::uint8_t>(n_rows * kFp8IdxRowBytes);
+    CHECK_HIP(hipMemset(d_kv8, 0xaa, n_rows * kFp8KvRowBytes));
+    CHECK_HIP(hipMemset(d_ki8, 0xaa, n_rows * kFp8IdxRowBytes));
+    assert(LaunchKvCacheAppendFp8(d_k, d_v, d_kv8, 0, n_rows, 256, nullptr));
+    assert(LaunchIdxCacheAppendFp8(d_ki, d_ki8, 0, n_rows, 128, nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto got_kv = FromDev(d_kv8, n_rows * kFp8KvRowBytes);
+    const auto got_ki = FromDev(d_ki8, n_rows * kFp8IdxRowBytes);
+
+    std::vector<std::uint8_t> ref_kv(n_rows * kFp8KvRowBytes, 0);
+    std::vector<std::uint8_t> ref_ki(n_rows * kFp8IdxRowBytes, 0);
+    for (int r = 0; r < n_rows; ++r) {
+      std::uint8_t* dst = ref_kv.data() + r * kFp8KvRowBytes;
+      float scales[4];
+      for (int part = 0; part < 2; ++part) {
+        const float* src = (part == 0 ? k.data() : v.data()) + r * 256;
+        for (int g = 0; g < 2; ++g) {
+          float amax = 0.0f;
+          for (int i = 0; i < 128; ++i)
+            amax = std::max(amax, std::fabs(src[g * 128 + i]));
+          const float sc = HostUe8m0Scale(amax, 0.0f);
+          const float qsc = (sc == 0.0f) ? 0.0f : (1.0f / sc);
+          scales[part * 2 + g] = sc;
+          for (int i = 0; i < 128; ++i)
+            dst[part * 256 + g * 128 + i] = HostF32ToE4m3(src[g * 128 + i] * qsc);
+        }
+      }
+      std::memcpy(dst + 512, scales, 16);
+
+      std::uint8_t* idst = ref_ki.data() + r * kFp8IdxRowBytes;
+      float iamax = 0.0f;
+      for (int i = 0; i < 128; ++i)
+        iamax = std::max(iamax, std::fabs(ki[r * 128 + i]));
+      const float isc = HostUe8m0Scale(iamax, 1e-10f);
+      const float iqsc = (isc == 0.0f) ? 0.0f : (1.0f / isc);
+      for (int i = 0; i < 128; ++i)
+        idst[i] = HostF32ToE4m3(ki[r * 128 + i] * iqsc);
+      std::memcpy(idst + 128, &isc, 4);
+    }
+    assert(got_kv == ref_kv);
+    assert(got_ki == ref_ki);
+    std::puts("  FP8 KV & Idx append: exact byte-for-byte parity (incl. e=94..135)");
+
+    // Dedicated edge-exponent MQA check (fast e=95,104,105,134 and slow e=94,135).
+    std::vector<float> q_edge(16 * 256, 0.0f);
+    for (int h = 0; h < 16; ++h) {
+      q_edge[h * 256 + 2] = 0.1f * (h + 1);
+      q_edge[h * 256 + 1] = 1e-5f * (h + 1);
+    }
+    auto* d_qe = ToDev(q_edge);
+    auto* d_oe_ref = DevAlloc<float>(q_edge.size());
+    auto* d_oe_wmma = DevAlloc<float>(q_edge.size());
+    const float scale = 1.0f / std::sqrt(256.0f);
+    assert(LaunchMqaAttentionFp8(d_qe, d_kv8, nullptr, d_oe_ref, n_rows - 1, 1,
+                                 16, 256, 0, scale, nullptr, nullptr, false));
+    // Trigger WMMA kernel directly via 9 tokens or verify non-NaN finite via fallback + batch=9.
+    std::vector<float> q_edge9(9 * 16 * 256, 0.0f);
+    for (int t = 0; t < 9; ++t) {
+      std::copy(q_edge.begin(), q_edge.end(), q_edge9.begin() + t * 16 * 256);
+    }
+    auto* d_qe9 = ToDev(q_edge9);
+    auto* d_oe9_ref = DevAlloc<float>(q_edge9.size());
+    auto* d_oe9_wmma = DevAlloc<float>(q_edge9.size());
+    assert(LaunchMqaAttentionFp8(d_qe9, d_kv8, nullptr, d_oe9_ref, 7, 9, 16,
+                                 256, 0, scale, nullptr, nullptr, false));
+    assert(LaunchMqaAttentionFp8(d_qe9, d_kv8, nullptr, d_oe9_wmma, 7, 9, 16,
+                                 256, 0, scale, nullptr, nullptr, true));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto oe_ref = FromDev(d_oe9_ref, q_edge9.size());
+    const auto oe_wmma = FromDev(d_oe9_wmma, q_edge9.size());
+    for (std::size_t i = 0; i < oe_ref.size(); ++i) {
+      assert(std::isfinite(oe_ref[i]));
+      assert(std::isfinite(oe_wmma[i]));
+    }
+    // Check relative tolerance because row 7 has peak value ~448*256.
+    float max_rel = 0.0f;
+    for (std::size_t i = 0; i < oe_ref.size(); ++i) {
+      const float denom = std::max(1.0f, std::fabs(oe_ref[i]));
+      max_rel = std::max(max_rel, std::fabs(oe_ref[i] - oe_wmma[i]) / denom);
+    }
+    AssertErr("FP8 MQA edge-exp WMMA rel", max_rel, 5e-3f);
+
+    CHECK_HIP(hipFree(d_qe));
+    CHECK_HIP(hipFree(d_oe_ref));
+    CHECK_HIP(hipFree(d_oe_wmma));
+    CHECK_HIP(hipFree(d_qe9));
+    CHECK_HIP(hipFree(d_oe9_ref));
+    CHECK_HIP(hipFree(d_oe9_wmma));
+    CHECK_HIP(hipFree(d_k));
+    CHECK_HIP(hipFree(d_v));
+    CHECK_HIP(hipFree(d_ki));
+    CHECK_HIP(hipFree(d_kv8));
+    CHECK_HIP(hipFree(d_ki8));
+  }
+
+  // 2. Indexer scoring FP8 parity at stride = 91155.
+  {
+    constexpr int stride = 91155;
+    constexpr int n = 32;
+    std::vector<float> keys(stride * 128), q(n * 512), weights(n * 4);
+    for (auto& x : keys) x = dist(rng);
+    for (auto& x : q) x = dist(rng);
+    for (auto& x : weights) x = dist(rng);
+    auto* d_k32 = ToDev(keys);
+    auto* d_k8 = DevAlloc<std::uint8_t>(static_cast<std::size_t>(stride) *
+                                        kFp8IdxRowBytes);
+    auto* d_q = ToDev(q);
+    auto* d_w = ToDev(weights);
+    auto* d_sc = DevAlloc<float>(static_cast<std::size_t>(n) * stride);
+    assert(LaunchIdxCacheAppendFp8(d_k32, d_k8, 0, stride, 128, nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto h_k8 =
+        FromDev(d_k8, static_cast<std::size_t>(stride) * kFp8IdxRowBytes);
+
+    for (int batch : {1, 2, 3, 4, 5, 6, 7, 8, n}) {
+      const auto eval = [&](bool tiled) {
+        CHECK_HIP(hipMemset(d_sc, 0xff,
+                            static_cast<std::size_t>(batch) * stride *
+                                sizeof(float)));
+        assert(LaunchIndexerScoresFp8(d_q, d_w, d_k8, d_sc, stride - batch,
+                                      batch, 4, 128, stride, nullptr, tiled));
+        return FromDev(d_sc, static_cast<std::size_t>(batch) * stride);
+      };
+      const auto ref = eval(false);
+      const auto got = eval(true);
+      if (batch < 5) {
+        assert(ref == got);
+      } else {
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+          if (ref[i] == -FLT_MAX) {
+            assert(got[i] == -FLT_MAX);
+          } else {
+            max_diff = std::max(max_diff, std::fabs(ref[i] - got[i]));
+          }
+        }
+        assert(max_diff < 2e-3f);
+      }
+      if (batch == 1 || batch == 4) {
+        // Spot-check against CPU FP64 reference of quantized FP8 keys.
+        const double scale = 1.0 / std::sqrt(512.0);
+        float max_cpu_err = 0.0f;
+        for (int t = 0; t < batch; ++t) {
+          for (int j : {0, 123, 4567, 91150, stride - 1}) {
+            if (j > stride - batch + t) {
+              assert(got[static_cast<std::size_t>(t) * stride + j] == -FLT_MAX);
+              continue;
+            }
+            const std::uint8_t* row =
+                h_k8.data() + static_cast<std::size_t>(j) * kFp8IdxRowBytes;
+            float ks = 0.0f;
+            std::memcpy(&ks, row + 128, 4);
+            double tot = 0.0;
+            for (int h = 0; h < 4; ++h) {
+              double dot = 0.0;
+              for (int d = 0; d < 128; ++d) {
+                dot += double(q[(t * 4 + h) * 128 + d]) *
+                       double(HostE4m3ToF32(row[d]) * ks);
+              }
+              tot += std::max(0.0, dot) * double(weights[t * 4 + h]) * scale;
+            }
+            max_cpu_err = std::max(
+                max_cpu_err,
+                std::fabs(got[static_cast<std::size_t>(t) * stride + j] -
+                          static_cast<float>(tot)));
+          }
+        }
+        assert(max_cpu_err < 1e-4f);
+      }
+    }
+    std::puts("  FP8 Indexer scores: 0-ULP decode/verify + WMMA parity at 91155 keys");
+    CHECK_HIP(hipFree(d_k32));
+    CHECK_HIP(hipFree(d_k8));
+    CHECK_HIP(hipFree(d_q));
+    CHECK_HIP(hipFree(d_w));
+    CHECK_HIP(hipFree(d_sc));
+  }
+
+  // 3. MQA FP8 dense & sparse parity (fallback, Split-KV, WMMA).
+  {
+    constexpr int n_kv = 2500;
+    constexpr int n_heads = 16;
+    constexpr int head_dim = 256;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> k(n_kv * head_dim), v(n_kv * head_dim);
+    for (auto& x : k) x = dist(rng);
+    for (auto& x : v) x = dist(rng);
+    // Inject small-scale exponent rows (e=94, 95, 104, 105) inside normal context.
+    const int tiny_exps[4] = {94, 95, 104, 105};
+    for (int i = 0; i < 4; ++i) {
+      const int r = 10 + i;
+      const float peak = 448.0f * std::ldexp(1.0f, tiny_exps[i] - 127);
+      std::fill(k.begin() + r * 256, k.begin() + (r + 1) * 256, peak * 0.25f);
+      std::fill(v.begin() + r * 256, v.begin() + (r + 1) * 256, peak * 0.25f);
+      k[r * 256] = peak;
+      k[r * 256 + 128] = -peak;
+      v[r * 256] = peak;
+      v[r * 256 + 128] = -peak;
+    }
+
+    auto* d_k = ToDev(k);
+    auto* d_v = ToDev(v);
+    auto* d_kv8 = DevAlloc<std::uint8_t>(n_kv * kFp8KvRowBytes);
+    assert(LaunchKvCacheAppendFp8(d_k, d_v, d_kv8, 0, n_kv, head_dim, nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto h_kv8 = FromDev(d_kv8, n_kv * kFp8KvRowBytes);
+
+    auto cpu_mqa_fp8 = [&](const std::vector<float>& q,
+                           const std::vector<std::int32_t>* topk, int pos0,
+                           int n_tok, int top_k) {
+      std::vector<float> out(static_cast<std::size_t>(n_tok) * n_heads * head_dim,
+                             0.0f);
+      for (int t = 0; t < n_tok; ++t) {
+        const int valid_kv = pos0 + t + 1;
+        const int n_keys = topk ? top_k : valid_kv;
+        for (int h = 0; h < n_heads; ++h) {
+          const float* qp = q.data() + (t * n_heads + h) * head_dim;
+          std::vector<double> scores(n_keys, -1e30);
+          double mx = -1e30;
+          for (int i = 0; i < n_keys; ++i) {
+            const int p = topk ? (*topk)[t * top_k + i] : i;
+            if (p < 0 || p >= valid_kv) continue;
+            const std::uint8_t* row = h_kv8.data() + p * kFp8KvRowBytes;
+            float sc[4];
+            std::memcpy(sc, row + 512, 16);
+            double dot = 0.0;
+            for (int d = 0; d < head_dim; ++d) {
+              const float sk = sc[d >> 7];
+              dot += double(qp[d]) * double(HostE4m3ToF32(row[d]) * sk);
+            }
+            scores[i] = dot * double(scale);
+            mx = std::max(mx, scores[i]);
+          }
+          double denom = 0.0;
+          std::vector<double> acc(head_dim, 0.0);
+          for (int i = 0; i < n_keys; ++i) {
+            const int p = topk ? (*topk)[t * top_k + i] : i;
+            if (p < 0 || p >= valid_kv) continue;
+            const double w = std::exp(scores[i] - mx);
+            denom += w;
+            const std::uint8_t* row = h_kv8.data() + p * kFp8KvRowBytes;
+            float sc[4];
+            std::memcpy(sc, row + 512, 16);
+            for (int d = 0; d < head_dim; ++d) {
+              const float sv = sc[2 + (d >> 7)];
+              acc[d] += w * double(HostE4m3ToF32(row[256 + d]) * sv);
+            }
+          }
+          for (int d = 0; d < head_dim; ++d) {
+            out[(t * n_heads + h) * head_dim + d] =
+                static_cast<float>(denom > 0.0 ? acc[d] / denom : 0.0);
+          }
+        }
+      }
+      return out;
+    };
+
+    MqaSplitScratch split{};
+    split.buf = DevAlloc<float>(MqaSplitScratch::Elems());
+    for (bool sparse : {false, true}) {
+      const int pos0 = sparse ? 2400 : 300;
+      const int top_k = sparse ? 2048 : 0;
+      for (int n_tok : {1, 4, 16}) {
+        std::vector<float> q(static_cast<std::size_t>(n_tok) * n_heads *
+                             head_dim);
+        for (auto& x : q) x = dist(rng);
+        std::vector<std::int32_t> topk;
+        std::int32_t* d_topk = nullptr;
+        if (sparse) {
+          topk.resize(static_cast<std::size_t>(n_tok) * top_k);
+          for (int t = 0; t < n_tok; ++t) {
+            std::vector<int> perm(pos0 + t + 1);
+            std::iota(perm.begin(), perm.end(), 0);
+            std::shuffle(perm.begin(), perm.end(), rng);
+            std::copy(perm.begin(), perm.begin() + top_k,
+                      topk.begin() + t * top_k);
+          }
+          d_topk = ToDev(topk);
+        }
+        auto* d_q = ToDev(q);
+        auto* d_o = DevAlloc<float>(q.size());
+        const auto ref = cpu_mqa_fp8(q, sparse ? &topk : nullptr, pos0, n_tok,
+                                     top_k);
+        char label[64];
+
+        // Fallback FP32 path.
+        assert(LaunchMqaAttentionFp8(d_q, d_kv8, d_topk, d_o, pos0, n_tok,
+                                     n_heads, head_dim, top_k, scale, nullptr,
+                                     &split, false));
+        CHECK_HIP(hipDeviceSynchronize());
+        std::snprintf(label, sizeof(label), "FP8 MQA fb %s N=%d",
+                      sparse ? "sparse" : "dense", n_tok);
+        AssertErr(label, MaxAbsErr(FromDev(d_o, q.size()), ref), 5e-4f);
+
+        // Split-KV (N<=8) or WMMA (N=16) path.
+        assert(LaunchMqaAttentionFp8(d_q, d_kv8, d_topk, d_o, pos0, n_tok,
+                                     n_heads, head_dim, top_k, scale, nullptr,
+                                     &split, true));
+        CHECK_HIP(hipDeviceSynchronize());
+        std::snprintf(label, sizeof(label), "FP8 MQA %s %s N=%d",
+                      n_tok <= 8 ? "SplitKV" : "WMMA",
+                      sparse ? "sparse" : "dense", n_tok);
+        AssertErr(label, MaxAbsErr(FromDev(d_o, q.size()), ref),
+                  n_tok <= 8 ? 5e-4f : 3e-3f);
+
+        CHECK_HIP(hipFree(d_q));
+        CHECK_HIP(hipFree(d_o));
+        if (d_topk) CHECK_HIP(hipFree(d_topk));
+      }
+    }
+    CHECK_HIP(hipFree(split.buf));
+    CHECK_HIP(hipFree(d_k));
+    CHECK_HIP(hipFree(d_v));
+    CHECK_HIP(hipFree(d_kv8));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1678,6 +2083,7 @@ int main() {
   TestGdpChunkwiseParity(rng);
   TestIndexerAndMqa(rng);
   TestMqaWmmaAndSplitKV(rng);
+  TestFp8KvAndIndexer(rng);
   TestScalarRadixTieBreak();
   TestParallelRadix(rng);
   TestQueryKeyTiles(rng);
