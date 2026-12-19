@@ -662,13 +662,17 @@ void TestMxfp4Moe(std::mt19937& rng) {
   assert(LaunchMxfp4MoeDownAccum(d_mid, dn_soa, d_ids, d_wts, d_out_dir, N, K,
                                  D, FF, nullptr));
 
+  const int N_big = 80;
   MoeGroupScratch gs;
-  gs.expert_counts = DevAlloc<std::int32_t>(E);
+  gs.expert_counts = DevAlloc<std::int32_t>(std::max(E, 160));
   gs.expert_offsets = DevAlloc<std::int32_t>(std::max(E + 1, 82));
-  gs.sorted_pair_idx = DevAlloc<std::int32_t>(N * K);
-  gs.mid_buf = DevAlloc<float>(N * K * FF);
+  gs.sorted_pair_idx = DevAlloc<std::int32_t>(N_big * K);
+  gs.mid_buf = DevAlloc<float>(N_big * K * FF);
   gs.down_tmp = DevAlloc<float>(8 * K * D);
-  gs.latent_bf16 = DevAlloc<std::uint16_t>(N * D);
+  gs.latent_bf16 = DevAlloc<std::uint16_t>(N_big * D);
+  gs.latent_q8 = DevAlloc<std::int8_t>(8 * D);
+  gs.latent_q8_d = DevAlloc<float>(8 * (D / 32));
+  gs.mid_q8_d = DevAlloc<float>(8 * K * (FF / 32));
   auto* d_out_sm = DevAlloc<float>(4 * D);
   assert(LaunchMxfp4MoeGrouped(d_lat, up_soa, dn_soa, d_ids, d_wts, d_out_grp,
                                gs, N, E, K, D, FF, clamp_lim, nullptr));
@@ -700,29 +704,36 @@ void TestMxfp4Moe(std::mt19937& rng) {
     return float(acc);
   };
 
-  std::vector<float> ref(N * D, 0.0f);
-  for (int t = 0; t < N; ++t) {
-    for (int k = 0; k < K; ++k) {
-      const int e = ids_h[t * K + k];
-      const float wt = wts_h[t * K + k];
-      std::vector<float> mid(FF);
-      for (int r = 0; r < FF; ++r) {
-        const std::size_t off = (std::size_t(e) * FF + r) * (D / 32) * 17;
-        float v = mxfp4_row_dot(up_aos.data() + off, latent.data() + t * D, D);
-        if (v <= 0.0f) {
-          mid[r] = 0.0f;
-        } else {
-          float c = clamp_lim * std::tanh(v / clamp_lim);
-          mid[r] = c * c;
+  auto compute_ref = [&](const std::vector<float>& lat_in,
+                         const std::vector<std::int32_t>& ids_in,
+                         const std::vector<float>& wts_in, int nt) {
+    std::vector<float> r_out(std::size_t(nt) * D, 0.0f);
+    for (int t = 0; t < nt; ++t) {
+      for (int k = 0; k < K; ++k) {
+        const int e = ids_in[t * K + k];
+        const float wt = wts_in[t * K + k];
+        std::vector<float> mid(FF);
+        for (int r = 0; r < FF; ++r) {
+          const std::size_t off = (std::size_t(e) * FF + r) * (D / 32) * 17;
+          float v = mxfp4_row_dot(up_aos.data() + off, lat_in.data() + t * D, D);
+          if (v <= 0.0f) {
+            mid[r] = 0.0f;
+          } else {
+            float c = clamp_lim * std::tanh(v / clamp_lim);
+            mid[r] = c * c;
+          }
+        }
+        for (int r = 0; r < D; ++r) {
+          const std::size_t off = (std::size_t(e) * D + r) * (FF / 32) * 17;
+          r_out[t * D + r] +=
+              wt * mxfp4_row_dot(dn_aos.data() + off, mid.data(), FF);
         }
       }
-      for (int r = 0; r < D; ++r) {
-        const std::size_t off = (std::size_t(e) * D + r) * (FF / 32) * 17;
-        ref[t * D + r] +=
-            wt * mxfp4_row_dot(dn_aos.data() + off, mid.data(), FF);
-      }
     }
-  }
+    return r_out;
+  };
+
+  const auto ref = compute_ref(latent, ids_h, wts_h, N);
   float max_ref_mag = 0.0f;
   for (float v : ref) max_ref_mag = std::max(max_ref_mag, std::fabs(v));
   std::printf("  MXFP4 MoE max_ref=%.1f | abs_dir=%.3e abs_grp=%.3e abs_dg=%.3e\n",
@@ -733,15 +744,85 @@ void TestMxfp4Moe(std::mt19937& rng) {
             MaxAbsErr(got_sm, ref_sm) / std::max(1.0f, max_ref_mag), 1e-5f);
   AssertErr("MXFP4 MoE Direct vs CPU (norm)",
             MaxAbsErr(got_dir, ref) / std::max(1.0f, max_ref_mag), 1e-5f);
-  // Grouped path uses RDNA 3.5 BF16 WMMA (~7-bit mantissa on activations + squared act).
-  AssertErr("MXFP4 MoE Grouped vs CPU (norm)",
+  // Grouped path uses RDNA 3.5 FP16 WMMA.
+  AssertErr("MXFP4 MoE Grouped N=12 vs CPU (norm)",
             MaxAbsErr(got_grp, ref) / std::max(1.0f, max_ref_mag), 5e-3f);
   AssertErr("MXFP4 MoE Direct vs Grouped (norm)",
             MaxAbsErr(got_dir, got_grp) / std::max(1.0f, max_ref_mag), 5e-3f);
 
+  // Block 3A: int8 + v_dot4 small-batch MoE with forced count buckets (1, 2, 3, 5).
+  if (IsRdna3DenseWmmaAvailable()) {
+    std::vector<std::int32_t> ids_col(8 * K);
+    std::vector<float> wts_col(8 * K, 0.79f);
+    // Token 0..4 share expert 0 (cnt=5), tokens 0..2 share expert 1 (cnt=3),
+    // tokens 0..1 share expert 2 (cnt=2), rest distinct (cnt=1).
+    for (int t = 0; t < 8; ++t) {
+      ids_col[t * K + 0] = (t < 5) ? 0 : (10 + t);
+      ids_col[t * K + 1] = (t < 3) ? 1 : (18 + t);
+      ids_col[t * K + 2] = (t < 2) ? 2 : (24 + (t % 7));
+      ids_col[t * K + 3] = 3 + t;
+    }
+    auto* d_ids_col = ToDev(ids_col);
+    auto* d_wts_col = ToDev(wts_col);
+    auto* d_out_q8 = DevAlloc<float>(8 * D);
+    const auto ref_col = compute_ref(latent, ids_col, wts_col, 8);
+    float max_col = 0.0f;
+    for (float v : ref_col) max_col = std::max(max_col, std::fabs(v));
+    for (int nt : {1, 2, 4, 7, 8}) {
+      assert(LaunchMxfp4MoeQ8Small(d_lat, up_soa, dn_soa, d_ids_col, d_wts_col,
+                                   d_out_q8, gs, nt, K, D, FF, clamp_lim,
+                                   nullptr));
+      CHECK_HIP(hipDeviceSynchronize());
+      const auto got_q8 = FromDev(d_out_q8, std::size_t(nt) * D);
+      std::vector<float> ref_nt(ref_col.begin(), ref_col.begin() + nt * D);
+      char label[64];
+      std::snprintf(label, sizeof(label), "MXFP4 MoE Q8Small N=%d (norm)", nt);
+      AssertErr(label, MaxAbsErr(got_q8, ref_nt) / std::max(1.0f, max_col),
+                1.5e-2f);
+    }
+    CHECK_HIP(hipFree(d_ids_col));
+    CHECK_HIP(hipFree(d_wts_col));
+    CHECK_HIP(hipFree(d_out_q8));
+  }
+
+  // Block 3A: FP16 WMMA grouped MoE at N=80 exercising count > 32 and count > 64.
+  {
+    std::vector<float> lat80(std::size_t(N_big) * D);
+    for (auto& v : lat80) v = dist(rng);
+    std::vector<std::int32_t> ids80(std::size_t(N_big) * K);
+    std::vector<float> wts80(std::size_t(N_big) * K, 0.79f);
+    for (int t = 0; t < N_big; ++t) {
+      ids80[t * K + 0] = 0;                 // cnt = 80 (> 64)
+      ids80[t * K + 1] = 1 + (t % 2);       // cnt = 40 (> 32)
+      ids80[t * K + 2] = 3 + (t % 4);       // cnt = 20
+      ids80[t * K + 3] = 7 + (t % 25);      // cnt = 3..4
+    }
+    auto* d_lat80 = ToDev(lat80);
+    auto* d_ids80 = ToDev(ids80);
+    auto* d_wts80 = ToDev(wts80);
+    auto* d_out80 = DevAlloc<float>(std::size_t(N_big) * D);
+    assert(LaunchMxfp4MoeGrouped(d_lat80, up_soa, dn_soa, d_ids80, d_wts80,
+                                 d_out80, gs, N_big, E, K, D, FF, clamp_lim,
+                                 nullptr));
+    CHECK_HIP(hipDeviceSynchronize());
+    const auto got80 = FromDev(d_out80, std::size_t(N_big) * D);
+    const auto ref80 = compute_ref(lat80, ids80, wts80, N_big);
+    float max80 = 0.0f;
+    for (float v : ref80) max80 = std::max(max80, std::fabs(v));
+    AssertErr("MXFP4 MoE Grouped N=80 vs CPU (norm)",
+              MaxAbsErr(got80, ref80) / std::max(1.0f, max80), 5e-3f);
+    CHECK_HIP(hipFree(d_lat80));
+    CHECK_HIP(hipFree(d_ids80));
+    CHECK_HIP(hipFree(d_wts80));
+    CHECK_HIP(hipFree(d_out80));
+  }
+
   CHECK_HIP(hipFree(d_out_sm));
   CHECK_HIP(hipFree(gs.down_tmp));
   CHECK_HIP(hipFree(gs.latent_bf16));
+  CHECK_HIP(hipFree(gs.latent_q8));
+  CHECK_HIP(hipFree(gs.latent_q8_d));
+  CHECK_HIP(hipFree(gs.mid_q8_d));
   CHECK_HIP(hipFree(d_lat));
   CHECK_HIP(hipFree(d_lg));
   CHECK_HIP(hipFree(d_b));

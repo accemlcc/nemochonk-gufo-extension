@@ -379,7 +379,21 @@ struct MoeGroupScratch {
   float* mid_buf{nullptr};                // [max_tokens * top_k * n_ff_exp]
   float* down_tmp{nullptr};               // [8 * top_k * d_latent] (optional, for small-batch dedup)
   std::uint16_t* latent_bf16{nullptr};    // [max_tokens * d_latent] (optional, for WMMA Up)
+  std::int8_t* latent_q8{nullptr};        // [8 * d_latent] for small-batch v_dot4 MoE
+  float* latent_q8_d{nullptr};            // [8 * (d_latent / 32)]
+  float* mid_q8_d{nullptr};               // [8 * top_k * (n_ff_exp / 32)] (mid_q8 reuses mid_buf)
 };
+
+// Small-batch (1 <= n_tokens <= 8, n_tokens * top_k <= 80) int8 + v_dot4 MXFP4 MoE
+// with fused Up+ClampedReluSqr->Q8 in LDS, count-bucket dispatch (cnt==1 vs 2/4/8),
+// and deterministic weighted reduction (zero atomicAdd, zero hipMemset).
+bool LaunchMxfp4MoeQ8Small(const float* latent, Mxfp4SoA up_exps,
+                           Mxfp4SoA down_exps,
+                           const std::int32_t* topk_ids,
+                           const float* topk_weights, float* latent_out,
+                           const MoeGroupScratch& scratch, int n_tokens,
+                           int top_k, int d_latent, int n_ff_exp,
+                           float clamp_limit, hipStream_t stream);
 
 // Small-batch (2 <= n_tokens <= 8, n_tokens * top_k <= 80) expert-deduplicated
 // MXFP4 MoE: groups active pairs in shared memory (zero memset, zero atomicAdd),

@@ -1097,19 +1097,6 @@ __launch_bounds__(128, 4) __global__
 }
 
 // ---------------- MXFP4 SoA Dot-Product Helper ----------------
-// Wave-register 16-entry E2M1 LUT via ds_bpermute_b32 (__shfl width=16):
-// 1 instruction per nibble, zero LDS bank conflicts, zero global LUT loads!
-__device__ __forceinline__ float InitE2M1Reg(int lane) {
-  static constexpr float kE2M1[16] = {
-       0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
-      -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
-  return kE2M1[lane & 15];
-}
-
-__device__ __forceinline__ float LookupE2M1(float e2m1_reg, std::uint32_t nib) {
-  return __shfl(e2m1_reg, static_cast<int>(nib), 16);
-}
-
 // Computes dot product of one 32-element MXFP4 block (16 bytes qs + 1 byte scale)
 // with 32 consecutive floats from x_blk.
 // Split-half packing: low nibble -> elements 0..15, high nibble -> elements 16..31.
@@ -1727,6 +1714,792 @@ __launch_bounds__(128, 4) __global__
   }
 }
 
+// ---------------- Block 3A: int8 + v_dot4 MXFP4 MoE (N=1..8) ----------------
+__device__ __forceinline__ int Sudot4(int a, int b, int c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
+  (void)a;
+  (void)b;
+  return c;
+#endif
+}
+
+__device__ __forceinline__ int Mxfp4Table4(std::uint32_t w, int sh) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  constexpr std::uint32_t kT0 = 0x03020100u;  // {0, 1, 2, 3}
+  constexpr std::uint32_t kT1 = 0x0C080604u;  // {4, 6, 8, 12}
+  constexpr std::uint32_t kT2 = 0xFDFEFF00u;  // {0, -1, -2, -3}
+  constexpr std::uint32_t kT3 = 0xF4F8FAFCu;  // {-4, -6, -8, -12}
+  const std::uint32_t n = (w >> sh) & 0x0F0F0F0Fu;
+  const std::uint32_t sel = n & 0x07070707u;
+  const std::uint32_t lo = __builtin_amdgcn_perm(kT1, kT0, sel);
+  const std::uint32_t hi = __builtin_amdgcn_perm(kT3, kT2, sel);
+  const std::uint32_t m = ((n >> 3) & 0x01010101u) * 0xFFu;
+  return static_cast<int>((hi & m) | (lo & ~m));
+#else
+  (void)w;
+  (void)sh;
+  return 0;
+#endif
+}
+
+__device__ __forceinline__ float Mxfp4Q8BlockDot(uint4 qv, std::uint8_t sc,
+                                                 const int4* __restrict__ xq_blk,
+                                                 float xd) {
+  const int4 xa = xq_blk[0];
+  const int4 xb = xq_blk[1];
+  int idot = 0;
+  idot = Sudot4(Mxfp4Table4(qv.x, 0), xa.x, idot);
+  idot = Sudot4(Mxfp4Table4(qv.y, 0), xa.y, idot);
+  idot = Sudot4(Mxfp4Table4(qv.z, 0), xa.z, idot);
+  idot = Sudot4(Mxfp4Table4(qv.w, 0), xa.w, idot);
+  idot = Sudot4(Mxfp4Table4(qv.x, 4), xb.x, idot);
+  idot = Sudot4(Mxfp4Table4(qv.y, 4), xb.y, idot);
+  idot = Sudot4(Mxfp4Table4(qv.z, 4), xb.z, idot);
+  idot = Sudot4(Mxfp4Table4(qv.w, 4), xb.w, idot);
+  return xd * E8M0ToFp32Half(sc) * static_cast<float>(idot);
+}
+
+__device__ __forceinline__ void WaveRoundQ8(float v, int lane,
+                                            std::int8_t* __restrict__ q_blk,
+                                            float* __restrict__ d_blk) {
+  if (__any(isnan(v))) {
+    q_blk[lane] = 0;
+    if (lane == 0) *d_blk = __builtin_nanf("");
+    return;
+  }
+  float amax = fabsf(v);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+  }
+  const float inv = (amax > 0.0f && isfinite(amax)) ? (127.0f / amax) : 0.0f;
+  int q = static_cast<int>(rintf(v * inv));
+  q = min(127, max(-127, q));
+  q_blk[lane] = static_cast<std::int8_t>(q);
+  if (lane == 0) *d_blk = amax / 127.0f;
+}
+
+__launch_bounds__(256) __global__
+    void RoundF32ToQ8Kernel(const float* __restrict__ x,
+                            std::int8_t* __restrict__ q,
+                            float* __restrict__ d, int n_rows, int cols) {
+  const int n_blocks = cols >> 5;
+  const int blk = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  if (blk >= n_rows * n_blocks) return;
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int r = blk / n_blocks;
+  const int s = blk % n_blocks;
+  const float v = x[static_cast<std::size_t>(r) * cols + (s << 5) + lane];
+  WaveRoundQ8(v, lane, q + static_cast<std::size_t>(r) * cols + (s << 5),
+              d + static_cast<std::size_t>(r) * n_blocks + s);
+}
+
+__global__ void MoeSmallBatchGroupByCountKernel(
+    const std::int32_t* __restrict__ topk_ids,
+    std::int32_t* __restrict__ active_and_counts,
+    std::int32_t* __restrict__ group_offsets,
+    std::int32_t* __restrict__ sorted_pairs, int total_pairs) {
+  __shared__ std::int32_t s_exp[kMaxSmallPairs];
+  __shared__ std::uint8_t s_used[kMaxSmallPairs];
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < total_pairs) {
+    s_exp[tid] = topk_ids[tid];
+    s_used[tid] = 0;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int n_active = 0;
+    int out_pos = 0;
+    for (int i = 0; i < total_pairs; ++i) {
+      if (s_used[i]) continue;
+      const int e = s_exp[i];
+      active_and_counts[n_active] = e;
+      group_offsets[n_active] = out_pos;
+      int cnt = 0;
+      for (int j = i; j < total_pairs; ++j) {
+        if (!s_used[j] && s_exp[j] == e) {
+          s_used[j] = 1;
+          sorted_pairs[out_pos++] = j;
+          ++cnt;
+        }
+      }
+      active_and_counts[kMaxSmallPairs + n_active] = cnt;
+      ++n_active;
+    }
+    group_offsets[n_active] = out_pos;
+    group_offsets[total_pairs + 1] = n_active;
+  }
+}
+
+__launch_bounds__(256, 2) __global__
+    void Mxfp4MoeQ8UpAct1Kernel(const std::int8_t* __restrict__ xq,
+                                const float* __restrict__ xd,
+                                const std::uint8_t* __restrict__ qs_all,
+                                const std::uint8_t* __restrict__ sc_all,
+                                const std::int32_t* __restrict__ topk_ids,
+                                std::int8_t* __restrict__ mid_q8,
+                                float* __restrict__ mid_q8_d, int d_latent,
+                                int n_ff_exp, float clamp_limit) {
+  const int pair = static_cast<int>(blockIdx.y);
+  const int expert = topk_ids[pair];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int row_in_blk = wave * 4 + (lane >> 3);
+  const int ll = lane & 7;
+  const int row = static_cast<int>(blockIdx.x) * 32 + row_in_blk;
+
+  const int n_blocks = d_latent >> 5;
+  const std::size_t row_blocks =
+      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(n_ff_exp) +
+       static_cast<std::size_t>(row)) *
+      static_cast<std::size_t>(n_blocks);
+  const auto* qs_row =
+      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
+  const std::uint8_t* sc_row = sc_all + row_blocks;
+
+  float acc = 0.0f;
+  if (row < n_ff_exp) {
+    for (int b = ll; b < n_blocks; b += 8) {
+      const auto* xq_blk = reinterpret_cast<const int4*>(xq + (b << 5));
+      acc += Mxfp4Q8BlockDot(qs_row[b], sc_row[b], xq_blk, xd[b]);
+    }
+  }
+  acc += __shfl_xor(acc, 4, 32);
+  acc += __shfl_xor(acc, 2, 32);
+  acc += __shfl_xor(acc, 1, 32);
+
+  __shared__ float s_mid[32];
+  if (ll == 0) {
+    s_mid[row_in_blk] =
+        (row < n_ff_exp) ? ClampedReluSqrDevice(acc, clamp_limit) : 0.0f;
+  }
+  __syncthreads();
+  if (wave == 0) {
+    WaveRoundQ8(
+        s_mid[lane], lane,
+        mid_q8 + static_cast<std::size_t>(pair) * n_ff_exp +
+            static_cast<int>(blockIdx.x) * 32,
+        mid_q8_d + static_cast<std::size_t>(pair) * (n_ff_exp >> 5) +
+            static_cast<int>(blockIdx.x));
+  }
+}
+
+template <int kNT>
+__launch_bounds__(256) __global__
+    void Mxfp4MoeQ8UpActBucketKernel(
+        const std::int8_t* __restrict__ xq, const float* __restrict__ xd,
+        const std::uint8_t* __restrict__ qs_all,
+        const std::uint8_t* __restrict__ sc_all,
+        const std::int32_t* __restrict__ active_and_counts,
+        const std::int32_t* __restrict__ group_offsets,
+        const std::int32_t* __restrict__ sorted_pairs,
+        std::int8_t* __restrict__ mid_q8, float* __restrict__ mid_q8_d,
+        int total_pairs, int top_k, int d_latent, int n_ff_exp,
+        float clamp_limit, int lo, int hi) {
+  const int g = static_cast<int>(blockIdx.y);
+  const int n_active = group_offsets[total_pairs + 1];
+  if (g >= n_active) return;
+  const int cnt = active_and_counts[kMaxSmallPairs + g];
+  if (cnt <= lo || cnt > hi) return;
+
+  const int expert = active_and_counts[g];
+  const int start = group_offsets[g];
+  int toks[kNT];
+#pragma unroll
+  for (int c = 0; c < kNT; ++c) {
+    const int idx = (c < cnt) ? c : (cnt - 1);
+    toks[c] = sorted_pairs[start + idx] / top_k;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int row_in_blk = wave * 4 + (lane >> 3);
+  const int ll = lane & 7;
+  const int row = static_cast<int>(blockIdx.x) * 32 + row_in_blk;
+
+  const int n_blocks = d_latent >> 5;
+  const std::size_t row_blocks =
+      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(n_ff_exp) +
+       static_cast<std::size_t>(row)) *
+      static_cast<std::size_t>(n_blocks);
+  const auto* qs_row =
+      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
+  const std::uint8_t* sc_row = sc_all + row_blocks;
+
+  float acc[kNT];
+#pragma unroll
+  for (int c = 0; c < kNT; ++c) acc[c] = 0.0f;
+
+  if (row < n_ff_exp) {
+    for (int b = ll; b < n_blocks; b += 8) {
+      const uint4 qv = qs_row[b];
+      const std::uint8_t sc = sc_row[b];
+#pragma unroll
+      for (int c = 0; c < kNT; ++c) {
+        const auto* xq_blk = reinterpret_cast<const int4*>(
+            xq + static_cast<std::size_t>(toks[c]) * d_latent + (b << 5));
+        const float xdv = xd[static_cast<std::size_t>(toks[c]) * n_blocks + b];
+        acc[c] += Mxfp4Q8BlockDot(qv, sc, xq_blk, xdv);
+      }
+    }
+  }
+
+  __shared__ float s_mid[kNT][32];
+#pragma unroll
+  for (int c = 0; c < kNT; ++c) {
+    float v = acc[c];
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    if (ll == 0 && c < cnt) {
+      s_mid[c][row_in_blk] =
+          (row < n_ff_exp) ? ClampedReluSqrDevice(v, clamp_limit) : 0.0f;
+    }
+  }
+  __syncthreads();
+  if (wave < cnt) {
+    const int pair = sorted_pairs[start + wave];
+    WaveRoundQ8(
+        s_mid[wave][lane], lane,
+        mid_q8 + static_cast<std::size_t>(pair) * n_ff_exp +
+            static_cast<int>(blockIdx.x) * 32,
+        mid_q8_d + static_cast<std::size_t>(pair) * (n_ff_exp >> 5) +
+            static_cast<int>(blockIdx.x));
+  }
+}
+
+__launch_bounds__(128, 4) __global__
+    void Mxfp4MoeQ8Down1Kernel(const std::int8_t* __restrict__ mid_q8,
+                               const float* __restrict__ mid_q8_d,
+                               const std::uint8_t* __restrict__ qs_all,
+                               const std::uint8_t* __restrict__ sc_all,
+                               const std::int32_t* __restrict__ topk_ids,
+                               float* __restrict__ down_tmp, int d_latent,
+                               int n_ff_exp) {
+  const int pair = static_cast<int>(blockIdx.y);
+  const int expert = topk_ids[pair];
+  const int wave = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int row = static_cast<int>(blockIdx.x) * 4 + wave;
+  if (row >= d_latent) return;
+
+  const int n_blocks = n_ff_exp >> 5;
+  const std::size_t row_blocks =
+      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(d_latent) +
+       static_cast<std::size_t>(row)) *
+      static_cast<std::size_t>(n_blocks);
+  const auto* qs_row =
+      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
+  const std::uint8_t* sc_row = sc_all + row_blocks;
+  const std::int8_t* mq = mid_q8 + static_cast<std::size_t>(pair) * n_ff_exp;
+  const float* md = mid_q8_d + static_cast<std::size_t>(pair) * n_blocks;
+
+  float acc = 0.0f;
+  for (int b = lane; b < n_blocks; b += 32) {
+    const auto* mq_blk = reinterpret_cast<const int4*>(mq + (b << 5));
+    acc += Mxfp4Q8BlockDot(qs_row[b], sc_row[b], mq_blk, md[b]);
+  }
+  const float sum = Wave32Sum(acc);
+  if (lane == 0) {
+    down_tmp[static_cast<std::size_t>(pair) * d_latent + row] = sum;
+  }
+}
+
+template <int kNT>
+__launch_bounds__(128) __global__
+    void Mxfp4MoeQ8DownBucketKernel(
+        const std::int8_t* __restrict__ mid_q8,
+        const float* __restrict__ mid_q8_d,
+        const std::uint8_t* __restrict__ qs_all,
+        const std::uint8_t* __restrict__ sc_all,
+        const std::int32_t* __restrict__ active_and_counts,
+        const std::int32_t* __restrict__ group_offsets,
+        const std::int32_t* __restrict__ sorted_pairs,
+        float* __restrict__ down_tmp, int total_pairs, int d_latent,
+        int n_ff_exp, int lo, int hi) {
+  const int g = static_cast<int>(blockIdx.y);
+  const int n_active = group_offsets[total_pairs + 1];
+  if (g >= n_active) return;
+  const int cnt = active_and_counts[kMaxSmallPairs + g];
+  if (cnt <= lo || cnt > hi) return;
+
+  const int expert = active_and_counts[g];
+  const int start = group_offsets[g];
+  int pairs[kNT];
+#pragma unroll
+  for (int c = 0; c < kNT; ++c) {
+    const int idx = (c < cnt) ? c : (cnt - 1);
+    pairs[c] = sorted_pairs[start + idx];
+  }
+
+  const int wave = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int row = static_cast<int>(blockIdx.x) * 4 + wave;
+  if (row >= d_latent) return;
+
+  const int n_blocks = n_ff_exp >> 5;
+  const std::size_t row_blocks =
+      (static_cast<std::size_t>(expert) * static_cast<std::size_t>(d_latent) +
+       static_cast<std::size_t>(row)) *
+      static_cast<std::size_t>(n_blocks);
+  const auto* qs_row =
+      reinterpret_cast<const uint4*>(qs_all + row_blocks * 16u);
+  const std::uint8_t* sc_row = sc_all + row_blocks;
+
+  float acc[kNT];
+#pragma unroll
+  for (int c = 0; c < kNT; ++c) acc[c] = 0.0f;
+
+  for (int b = lane; b < n_blocks; b += 32) {
+    const uint4 qv = qs_row[b];
+    const std::uint8_t sc = sc_row[b];
+#pragma unroll
+    for (int c = 0; c < kNT; ++c) {
+      const auto* mq_blk = reinterpret_cast<const int4*>(
+          mid_q8 + static_cast<std::size_t>(pairs[c]) * n_ff_exp + (b << 5));
+      const float mdv =
+          mid_q8_d[static_cast<std::size_t>(pairs[c]) * n_blocks + b];
+      acc[c] += Mxfp4Q8BlockDot(qv, sc, mq_blk, mdv);
+    }
+  }
+
+#pragma unroll
+  for (int c = 0; c < kNT; ++c) {
+    const float sum = Wave32Sum(acc[c]);
+    if (lane == 0 && c < cnt) {
+      down_tmp[static_cast<std::size_t>(pairs[c]) * d_latent + row] = sum;
+    }
+  }
+}
+
+__global__ void MoeWeightedSumKernel(const float* __restrict__ down_tmp,
+                                     const float* __restrict__ topk_weights,
+                                     float* __restrict__ latent_out,
+                                     int n_tokens, int top_k, int d_latent) {
+  const int row = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+  const int t = static_cast<int>(blockIdx.y);
+  if (t >= n_tokens || row >= d_latent) return;
+  float sum = 0.0f;
+  const int pair_base = t * top_k;
+  for (int k = 0; k < top_k; ++k) {
+    const int p = pair_base + k;
+    sum = fmaf(topk_weights[p],
+               down_tmp[static_cast<std::size_t>(p) * d_latent + row], sum);
+  }
+  latent_out[static_cast<std::size_t>(t) * d_latent + row] = sum;
+}
+
+// ---------------- Block 3A Part B: Prefill FP16 MXFP4 Grouped WMMA ----------------
+using Floatx8 = __attribute__((ext_vector_type(8))) float;
+using F16x16 = __attribute__((ext_vector_type(16))) _Float16;
+
+__device__ __forceinline__ F16x16 Mxfp4DecodeHalfToF16(uint4 qv,
+                                                       std::uint8_t sc_byte,
+                                                       int shift) {
+  F16x16 frag;
+#if defined(__HIP_DEVICE_COMPILE__)
+  if (__builtin_expect(sc_byte <= 133u, 1)) {
+    constexpr std::uint32_t kHiLo = 0x1A181400u;
+    constexpr std::uint32_t kHiHi = 0x22201E1Cu;
+    const std::uint16_t sc_bits =
+        (sc_byte >= 104u)
+            ? static_cast<std::uint16_t>((sc_byte - 103u) << 10)
+            : (sc_byte >= 94u ? static_cast<std::uint16_t>(1u << (sc_byte - 94u))
+                              : static_cast<std::uint16_t>(0u));
+    __half sc_h;
+    std::memcpy(&sc_h, &sc_bits, 2);
+    const __half2 dd = __half2half2(sc_h);
+    auto decode4 = [&](std::uint32_t codes) -> uint2 {
+      const std::uint32_t mag = codes & 0x07070707u;
+      const std::uint32_t nz = (mag + 0x7F7F7F7Fu) & 0x80808080u;
+      const std::uint32_t hb =
+          __builtin_amdgcn_perm(kHiHi, kHiLo, mag) |
+          (((codes & 0x08080808u) << 4) & nz);
+      const std::uint32_t p01 = __builtin_amdgcn_perm(0u, hb, 0x010C000Cu);
+      const std::uint32_t p23 = __builtin_amdgcn_perm(0u, hb, 0x030C020Cu);
+      __half2 h0, h1;
+      std::memcpy(&h0, &p01, 4);
+      std::memcpy(&h1, &p23, 4);
+      h0 = __hmul2(h0, dd);
+      h1 = __hmul2(h1, dd);
+      uint2 r;
+      std::memcpy(&r.x, &h0, 4);
+      std::memcpy(&r.y, &h1, 4);
+      return r;
+    };
+    const uint2 d0 = decode4(qv.x >> shift);
+    const uint2 d1 = decode4(qv.y >> shift);
+    const uint2 d2 = decode4(qv.z >> shift);
+    const uint2 d3 = decode4(qv.w >> shift);
+    const uint4 lo = make_uint4(d0.x, d0.y, d1.x, d1.y);
+    const uint4 hi = make_uint4(d2.x, d2.y, d3.x, d3.y);
+    std::memcpy(&frag, &lo, 16);
+    std::memcpy(reinterpret_cast<char*>(&frag) + 16, &hi, 16);
+    return frag;
+  }
+#endif
+  const float sc = E8M0ToFp32Half(sc_byte);
+  const std::uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+  _Float16 out[16];
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const std::uint32_t p = words[w] >> shift;
+    out[w * 4 + 0] = static_cast<_Float16>(DecodeMxfp4Nibble(p & 0x0Fu) * sc);
+    out[w * 4 + 1] =
+        static_cast<_Float16>(DecodeMxfp4Nibble((p >> 8) & 0x0Fu) * sc);
+    out[w * 4 + 2] =
+        static_cast<_Float16>(DecodeMxfp4Nibble((p >> 16) & 0x0Fu) * sc);
+    out[w * 4 + 3] =
+        static_cast<_Float16>(DecodeMxfp4Nibble((p >> 24) & 0x0Fu) * sc);
+  }
+  std::memcpy(&frag, out, sizeof(F16x16));
+  return frag;
+}
+
+__global__ void F32ToF16Kernel(const float* __restrict__ src,
+                               _Float16* __restrict__ dst, std::size_t n) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) dst[idx] = static_cast<_Float16>(src[idx]);
+}
+
+bool LaunchF32ToF16(const float* src, std::uint16_t* dst, std::size_t n,
+                    hipStream_t stream) {
+  if (n == 0) return true;
+  const std::size_t blocks = (n + 255u) / 256u;
+  hipLaunchKernelGGL(F32ToF16Kernel, dim3(static_cast<unsigned>(blocks)),
+                     dim3(256), 0, stream, src,
+                     reinterpret_cast<_Float16*>(dst), n);
+  return hipGetLastError() == hipSuccess;
+}
+
+__device__ __forceinline__ Floatx8 WmmaF16(F16x16 a, F16x16 b, Floatx8 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+     defined(__gfx1152__) || defined(__gfx1153__))
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+  (void)a;
+  (void)b;
+  return c;
+#endif
+}
+
+__device__ __forceinline__ F16x16 LoadF16x16(const _Float16* ptr) {
+  F16x16 v;
+  const uint4 lo = *reinterpret_cast<const uint4*>(ptr);
+  const uint4 hi = *reinterpret_cast<const uint4*>(ptr + 8);
+  std::memcpy(&v, &lo, 16);
+  std::memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16);
+  return v;
+}
+
+// Native RDNA 3.5 FP16 WMMA Grouped MXFP4 MoE Up + ClampedReluSqr -> FP16 mid_out.
+// Features: BN=32, b0+=4, ~13.3 KiB LDS (4 WGs/CU), software-pipelined b0+4 weight
+// prefetch, packed permute+__hmul2 MXFP4->FP16 decode (0-ULP for sc_byte <= 133).
+// Grid: (ceil(n_ff_exp / 64), n_experts), Block: 128 (4 waves).
+__launch_bounds__(128, 4) __global__
+    void Mxfp4MoeGroupedWmmaUpActF16Kernel(
+        const _Float16* __restrict__ latent_f16,
+        const std::uint8_t* __restrict__ qs_all,
+        const std::uint8_t* __restrict__ sc_all,
+        const std::int32_t* __restrict__ offsets,
+        const std::int32_t* __restrict__ sorted_pairs,
+        _Float16* __restrict__ mid_out_f16, int top_k, int d_latent,
+        int n_ff_exp, float clamp_limit) {
+  const int expert = static_cast<int>(blockIdx.y);
+  const int start = offsets[expert];
+  const int end = offsets[expert + 1];
+  if (start >= end) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int l16 = lane & 15;
+  const int half = lane >> 4;
+  const int blk_row0 = static_cast<int>(blockIdx.x) * 64;
+  const int row = blk_row0 + wave * 16 + l16;
+  const bool valid_row = (row < n_ff_exp);
+  const int n_blocks = d_latent >> 5;
+  const std::size_t exp_base_blocks =
+      static_cast<std::size_t>(expert) * static_cast<std::size_t>(n_ff_exp) *
+      static_cast<std::size_t>(n_blocks);
+  const auto* qs_exp =
+      reinterpret_cast<const uint4*>(qs_all + exp_base_blocks * 16u);
+  const std::uint8_t* sc_exp = sc_all + exp_base_blocks;
+
+  // 32 x 136 halfs = 8704 B, sQs[64][4] = 4096 B, sSc = 256 B -> ~13.3 KiB LDS.
+  __shared__ alignas(16) _Float16 sX[32][136];
+  __shared__ alignas(16) uint4 sQs[64][4];
+  __shared__ std::uint8_t sSc[64][4];
+  __shared__ int sPair[32];
+  __shared__ int sTok[32];
+
+  const int bi = tid & 3;
+  const int r_lo = tid >> 2;
+  const int gr0 = blk_row0 + r_lo;
+  const int gr1 = gr0 + 32;
+  const bool vr0 = (gr0 < n_ff_exp);
+  const bool vr1 = (gr1 < n_ff_exp);
+  const std::size_t base_off0 = static_cast<std::size_t>(gr0) * n_blocks + bi;
+  const std::size_t base_off1 = static_cast<std::size_t>(gr1) * n_blocks + bi;
+
+  for (int base = start; base < end; base += 32) {
+    const int count = min(32, end - base);
+    const bool has_hi = (count > 16);
+    if (tid < 32) {
+      if (tid < count) {
+        const int p = sorted_pairs[base + tid];
+        sPair[tid] = p;
+        sTok[tid] = p / top_k;
+      } else {
+        sPair[tid] = 0;
+        sTok[tid] = -1;
+      }
+    }
+    __syncthreads();
+
+    Floatx8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    Floatx8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    uint4 rq0 = vr0 ? qs_exp[base_off0] : make_uint4(0u, 0u, 0u, 0u);
+    std::uint8_t rs0 = vr0 ? sc_exp[base_off0] : 0u;
+    uint4 rq1 = vr1 ? qs_exp[base_off1] : make_uint4(0u, 0u, 0u, 0u);
+    std::uint8_t rs1 = vr1 ? sc_exp[base_off1] : 0u;
+
+    for (int b0 = 0; b0 < n_blocks; b0 += 4) {
+      sQs[r_lo][bi] = rq0;
+      sSc[r_lo][bi] = rs0;
+      sQs[r_lo + 32][bi] = rq1;
+      sSc[r_lo + 32][bi] = rs1;
+
+      const int load_vecs = has_hi ? (32 * 16) : (16 * 16);
+      for (int idx = tid; idx < load_vecs; idx += 128) {
+        const int ti = idx >> 4;
+        const int c8 = (idx & 15) << 3;
+        const int tok = sTok[ti];
+        if (tok >= 0) {
+          *reinterpret_cast<uint4*>(&sX[ti][c8]) =
+              *reinterpret_cast<const uint4*>(
+                  latent_f16 + static_cast<std::size_t>(tok) * d_latent +
+                  (b0 << 5) + c8);
+        } else {
+          *reinterpret_cast<uint4*>(&sX[ti][c8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      __syncthreads();
+
+      const int nb = b0 + 4;
+      if (nb < n_blocks) {
+        rq0 = vr0 ? qs_exp[base_off0 + nb] : make_uint4(0u, 0u, 0u, 0u);
+        rs0 = vr0 ? sc_exp[base_off0 + nb] : 0u;
+        rq1 = vr1 ? qs_exp[base_off1 + nb] : make_uint4(0u, 0u, 0u, 0u);
+        rs1 = vr1 ? sc_exp[base_off1 + nb] : 0u;
+      }
+
+      const int w_lr = wave * 16 + l16;
+#pragma unroll
+      for (int sb = 0; sb < 4; ++sb) {
+        const uint4 qv = sQs[w_lr][sb];
+        const std::uint8_t sc = sSc[w_lr][sb];
+        const F16x16 w_lo = Mxfp4DecodeHalfToF16(qv, sc, 0);
+        const F16x16 x0_lo = LoadF16x16(&sX[l16][sb * 32]);
+        acc0 = WmmaF16(x0_lo, w_lo, acc0);
+        if (has_hi) {
+          const F16x16 x1_lo = LoadF16x16(&sX[16 + l16][sb * 32]);
+          acc1 = WmmaF16(x1_lo, w_lo, acc1);
+        }
+        const F16x16 w_hi = Mxfp4DecodeHalfToF16(qv, sc, 4);
+        const F16x16 x0_hi = LoadF16x16(&sX[l16][sb * 32 + 16]);
+        acc0 = WmmaF16(x0_hi, w_hi, acc0);
+        if (has_hi) {
+          const F16x16 x1_hi = LoadF16x16(&sX[16 + l16][sb * 32 + 16]);
+          acc1 = WmmaF16(x1_hi, w_hi, acc1);
+        }
+      }
+      __syncthreads();
+    }
+
+    if (valid_row) {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int ti0 = 2 * r + half;
+        if (ti0 < count) {
+          mid_out_f16[static_cast<std::size_t>(sPair[ti0]) * n_ff_exp + row] =
+              static_cast<_Float16>(
+                  ClampedReluSqrDevice(acc0[r], clamp_limit));
+        }
+        if (has_hi) {
+          const int ti1 = 16 + ti0;
+          if (ti1 < count) {
+            mid_out_f16[static_cast<std::size_t>(sPair[ti1]) * n_ff_exp + row] =
+                static_cast<_Float16>(
+                    ClampedReluSqrDevice(acc1[r], clamp_limit));
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Native RDNA 3.5 FP16 WMMA Grouped MXFP4 MoE Down + atomicAdd weighted sum.
+// Features: BN=32, b0+=4, ~13.4 KiB LDS (4 WGs/CU), software-pipelined b0+4 weight
+// prefetch, packed permute+__hmul2 MXFP4->FP16 decode (0-ULP for sc_byte <= 133).
+// Grid: (ceil(d_latent / 64), n_experts), Block: 128 (4 waves).
+__launch_bounds__(128, 4) __global__
+    void Mxfp4MoeGroupedWmmaDownF16Kernel(
+        const _Float16* __restrict__ mid_in_f16,
+        const std::uint8_t* __restrict__ qs_all,
+        const std::uint8_t* __restrict__ sc_all,
+        const std::int32_t* __restrict__ offsets,
+        const std::int32_t* __restrict__ sorted_pairs,
+        const float* __restrict__ topk_weights, float* __restrict__ latent_out,
+        int top_k, int d_latent, int n_ff_exp) {
+  const int expert = static_cast<int>(blockIdx.y);
+  const int start = offsets[expert];
+  const int end = offsets[expert + 1];
+  if (start >= end) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int l16 = lane & 15;
+  const int half = lane >> 4;
+  const int blk_row0 = static_cast<int>(blockIdx.x) * 64;
+  const int row = blk_row0 + wave * 16 + l16;
+  const bool valid_row = (row < d_latent);
+  const int n_blocks = n_ff_exp >> 5;
+  const std::size_t exp_base_blocks =
+      static_cast<std::size_t>(expert) * static_cast<std::size_t>(d_latent) *
+      static_cast<std::size_t>(n_blocks);
+  const auto* qs_exp =
+      reinterpret_cast<const uint4*>(qs_all + exp_base_blocks * 16u);
+  const std::uint8_t* sc_exp = sc_all + exp_base_blocks;
+
+  __shared__ alignas(16) _Float16 sX[32][136];
+  __shared__ alignas(16) uint4 sQs[64][4];
+  __shared__ std::uint8_t sSc[64][4];
+  __shared__ int sPair[32];
+  __shared__ int sTok[32];
+  __shared__ float sWt[32];
+
+  const int bi = tid & 3;
+  const int r_lo = tid >> 2;
+  const int gr0 = blk_row0 + r_lo;
+  const int gr1 = gr0 + 32;
+  const bool vr0 = (gr0 < d_latent);
+  const bool vr1 = (gr1 < d_latent);
+  const std::size_t base_off0 = static_cast<std::size_t>(gr0) * n_blocks + bi;
+  const std::size_t base_off1 = static_cast<std::size_t>(gr1) * n_blocks + bi;
+
+  for (int base = start; base < end; base += 32) {
+    const int count = min(32, end - base);
+    const bool has_hi = (count > 16);
+    if (tid < 32) {
+      if (tid < count) {
+        const int p = sorted_pairs[base + tid];
+        sPair[tid] = p;
+        sTok[tid] = p / top_k;
+        sWt[tid] = topk_weights[p];
+      } else {
+        sPair[tid] = -1;
+        sTok[tid] = -1;
+        sWt[tid] = 0.0f;
+      }
+    }
+    __syncthreads();
+
+    Floatx8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    Floatx8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    uint4 rq0 = vr0 ? qs_exp[base_off0] : make_uint4(0u, 0u, 0u, 0u);
+    std::uint8_t rs0 = vr0 ? sc_exp[base_off0] : 0u;
+    uint4 rq1 = vr1 ? qs_exp[base_off1] : make_uint4(0u, 0u, 0u, 0u);
+    std::uint8_t rs1 = vr1 ? sc_exp[base_off1] : 0u;
+
+    for (int b0 = 0; b0 < n_blocks; b0 += 4) {
+      sQs[r_lo][bi] = rq0;
+      sSc[r_lo][bi] = rs0;
+      sQs[r_lo + 32][bi] = rq1;
+      sSc[r_lo + 32][bi] = rs1;
+
+      const int load_vecs = has_hi ? (32 * 16) : (16 * 16);
+      for (int idx = tid; idx < load_vecs; idx += 128) {
+        const int ti = idx >> 4;
+        const int c8 = (idx & 15) << 3;
+        const int p_id = sPair[ti];
+        if (p_id >= 0) {
+          *reinterpret_cast<uint4*>(&sX[ti][c8]) =
+              *reinterpret_cast<const uint4*>(
+                  mid_in_f16 + static_cast<std::size_t>(p_id) * n_ff_exp +
+                  (b0 << 5) + c8);
+        } else {
+          *reinterpret_cast<uint4*>(&sX[ti][c8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      __syncthreads();
+
+      const int nb = b0 + 4;
+      if (nb < n_blocks) {
+        rq0 = vr0 ? qs_exp[base_off0 + nb] : make_uint4(0u, 0u, 0u, 0u);
+        rs0 = vr0 ? sc_exp[base_off0 + nb] : 0u;
+        rq1 = vr1 ? qs_exp[base_off1 + nb] : make_uint4(0u, 0u, 0u, 0u);
+        rs1 = vr1 ? sc_exp[base_off1 + nb] : 0u;
+      }
+
+      const int w_lr = wave * 16 + l16;
+#pragma unroll
+      for (int sb = 0; sb < 4; ++sb) {
+        const uint4 qv = sQs[w_lr][sb];
+        const std::uint8_t sc = sSc[w_lr][sb];
+        const F16x16 w_lo = Mxfp4DecodeHalfToF16(qv, sc, 0);
+        const F16x16 x0_lo = LoadF16x16(&sX[l16][sb * 32]);
+        acc0 = WmmaF16(x0_lo, w_lo, acc0);
+        if (has_hi) {
+          const F16x16 x1_lo = LoadF16x16(&sX[16 + l16][sb * 32]);
+          acc1 = WmmaF16(x1_lo, w_lo, acc1);
+        }
+        const F16x16 w_hi = Mxfp4DecodeHalfToF16(qv, sc, 4);
+        const F16x16 x0_hi = LoadF16x16(&sX[l16][sb * 32 + 16]);
+        acc0 = WmmaF16(x0_hi, w_hi, acc0);
+        if (has_hi) {
+          const F16x16 x1_hi = LoadF16x16(&sX[16 + l16][sb * 32 + 16]);
+          acc1 = WmmaF16(x1_hi, w_hi, acc1);
+        }
+      }
+      __syncthreads();
+    }
+
+    if (valid_row) {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int ti0 = 2 * r + half;
+        if (ti0 < count) {
+          atomicAdd(
+              &latent_out[static_cast<std::size_t>(sTok[ti0]) * d_latent + row],
+              sWt[ti0] * acc0[r]);
+        }
+        if (has_hi) {
+          const int ti1 = 16 + ti0;
+          if (ti1 < count) {
+            atomicAdd(
+                &latent_out[static_cast<std::size_t>(sTok[ti1]) * d_latent + row],
+                sWt[ti1] * acc1[r]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 // ---------------- Native RDNA 3.5 (gfx1151) BF16->FP32 WMMA GEMM ----------------
 // Computes Y[N, O] = X[N, I] * W[O, I]^T (+ Y when add_to_y), converting X from
 // F32->BF16 on the fly in LDS (eliminates separate F32ToBf16 pass and avoids
@@ -1745,7 +2518,6 @@ bool IsRdna3Device() {
 }
 
 using Bf16x16 = __attribute__((ext_vector_type(16))) short;
-using Floatx8 = __attribute__((ext_vector_type(8))) float;
 
 __device__ __forceinline__ Floatx8 WmmaBf16(Bf16x16 a, Bf16x16 b, Floatx8 c) {
 #if defined(__HIP_DEVICE_COMPILE__) && \
@@ -1881,376 +2653,6 @@ __launch_bounds__(kWavesM * kWavesN * 32, 2) __global__
         }
       }
     }
-  }
-}
-
-__device__ __forceinline__ std::uint32_t PackTwoF32ToBf16(float f0, float f1) {
-  const std::uint32_t u0 = __float_as_uint(f0);
-  const std::uint32_t u1 = __float_as_uint(f1);
-#if defined(__HIP_DEVICE_COMPILE__)
-  return __builtin_amdgcn_perm(u1, u0, 0x07060302u);
-#else
-  return (u1 & 0xffff0000u) | (u0 >> 16);
-#endif
-}
-
-// Half-wave split MXFP4 -> BF16 WMMA fragment decode (~8x fewer VALU ops!):
-// lane 0..15 (half=0) decodes low 16 nibbles, lane 16..31 (half=1) decodes high 16 nibbles
-// using 1-op ds_bpermute_b32 (__shfl) E2M1 table + v_perm_b32 BF16 pack, then exchanges
-// 8 packed uint32s via 1-cycle __shfl_xor(..., 16, 32) so both halves get (w_lo, w_hi)!
-__device__ __forceinline__ void DecodeMxfp4ToBf16FragsSplit(
-    uint4 qv, std::uint8_t sc_byte, float e2m1_reg, int half, Bf16x16& w_lo,
-    Bf16x16& w_hi) {
-  const float sc = E8M0ToFp32Half(sc_byte);
-  const std::uint32_t shift = static_cast<std::uint32_t>(half) << 2;
-  const std::uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
-  std::uint32_t self_p[8];
-#pragma unroll
-  for (int widx = 0; widx < 4; ++widx) {
-    const std::uint32_t ps = words[widx] >> shift;
-    const float f0 = LookupE2M1(e2m1_reg, ps & 0xfu) * sc;
-    const float f1 = LookupE2M1(e2m1_reg, (ps >> 8) & 0xfu) * sc;
-    const float f2 = LookupE2M1(e2m1_reg, (ps >> 16) & 0xfu) * sc;
-    const float f3 = LookupE2M1(e2m1_reg, (ps >> 24) & 0xfu) * sc;
-    self_p[widx * 2 + 0] = PackTwoF32ToBf16(f0, f1);
-    self_p[widx * 2 + 1] = PackTwoF32ToBf16(f2, f3);
-  }
-  std::uint32_t other_p[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    other_p[i] = __shfl_xor(self_p[i], 16, 32);
-  }
-  std::uint32_t lo_p[8];
-  std::uint32_t hi_p[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    lo_p[i] = (half == 0) ? self_p[i] : other_p[i];
-    hi_p[i] = (half == 0) ? other_p[i] : self_p[i];
-  }
-  std::memcpy(&w_lo, lo_p, sizeof(Bf16x16));
-  std::memcpy(&w_hi, hi_p, sizeof(Bf16x16));
-}
-
-// Native RDNA 3.5 WMMA Grouped MXFP4 MoE Up + ClampedReluSqr -> BF16 mid_out.
-// Features: half-wave split __shfl E2M1 decode (8x less VALU), software-pipelined
-// b0+4 weight prefetch, BF16 latent/mid I/O (2x less memory traffic), N_tile=32!
-// Grid: (ceil(n_ff_exp / 64), n_experts), Block: 128 (4 waves).
-__launch_bounds__(128, 4) __global__
-    void Mxfp4MoeGroupedWmmaUpActKernel(
-        const float* __restrict__ latent_f32,
-        const std::uint16_t* __restrict__ latent_bf16,
-        const std::uint8_t* __restrict__ qs_all,
-        const std::uint8_t* __restrict__ sc_all,
-        const std::int32_t* __restrict__ offsets,
-        const std::int32_t* __restrict__ sorted_pairs,
-        std::uint16_t* __restrict__ mid_out_bf16, int top_k, int d_latent,
-        int n_ff_exp, float clamp_limit) {
-  const int expert = static_cast<int>(blockIdx.y);
-  const int start = offsets[expert];
-  const int end = offsets[expert + 1];
-  if (start >= end) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int wave = tid >> 5;
-  const int lane = tid & 31;
-  const int l16 = lane & 15;
-  const int half = lane >> 4;
-  const float e2m1_reg = InitE2M1Reg(lane);
-  const int blk_row0 = static_cast<int>(blockIdx.x) * 64;
-  const int row = blk_row0 + wave * 16 + l16;
-  const bool valid_row = (row < n_ff_exp);
-  const int n_blocks = d_latent >> 5;  // 24 (multiple of 4)
-  const std::size_t exp_base_blocks =
-      static_cast<std::size_t>(expert) * static_cast<std::size_t>(n_ff_exp) *
-      static_cast<std::size_t>(n_blocks);
-  const uint4* qs_exp =
-      reinterpret_cast<const uint4*>(qs_all + exp_base_blocks * 16u);
-  const std::uint8_t* sc_exp = sc_all + exp_base_blocks;
-
-  // 32 x 136 shorts = 8704 B, sQs[64][4] = 4096 B, sSc = 256 B -> ~13.3 KB LDS!
-  __shared__ alignas(16) short sX[32][136];
-  __shared__ alignas(16) uint4 sQs[64][4];
-  __shared__ std::uint8_t sSc[64][4];
-  __shared__ int sPair[32];
-  __shared__ int sTok[32];
-
-  const int bi = tid & 3;
-  const int r_lo = tid >> 2;
-  const int gr0 = blk_row0 + r_lo;
-  const int gr1 = blk_row0 + r_lo + 32;
-  const bool vr0 = (gr0 < n_ff_exp);
-  const bool vr1 = (gr1 < n_ff_exp);
-  const std::size_t base_off0 = static_cast<std::size_t>(gr0) * n_blocks + bi;
-  const std::size_t base_off1 = static_cast<std::size_t>(gr1) * n_blocks + bi;
-
-  for (int base = start; base < end; base += 32) {
-    const int count = min(32, end - base);
-    const bool has_hi = (count > 16);
-    if (tid < 32) {
-      if (tid < count) {
-        const int p = sorted_pairs[base + tid];
-        sPair[tid] = p;
-        sTok[tid] = p / top_k;
-      } else {
-        sPair[tid] = 0;
-        sTok[tid] = -1;
-      }
-    }
-    __syncthreads();
-
-    Floatx8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    Floatx8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-
-    // Prefetch b0 = 0 weight tile into registers.
-    uint4 rq0 = vr0 ? qs_exp[base_off0] : make_uint4(0, 0, 0, 0);
-    std::uint8_t rs0 = vr0 ? sc_exp[base_off0] : 0;
-    uint4 rq1 = vr1 ? qs_exp[base_off1] : make_uint4(0, 0, 0, 0);
-    std::uint8_t rs1 = vr1 ? sc_exp[base_off1] : 0;
-
-    for (int b0 = 0; b0 < n_blocks; b0 += 4) {
-      sQs[r_lo][bi] = rq0;
-      sSc[r_lo][bi] = rs0;
-      sQs[r_lo + 32][bi] = rq1;
-      sSc[r_lo + 32][bi] = rs1;
-
-      if (latent_bf16 != nullptr) {
-        const int load_vecs = has_hi ? (32 * 16) : (16 * 16);
-        for (int idx = tid; idx < load_vecs; idx += 128) {
-          const int ti = idx >> 4;
-          const int c8 = (idx & 15) << 3;
-          const int tok = sTok[ti];
-          if (tok >= 0) {
-            *reinterpret_cast<uint4*>(&sX[ti][c8]) =
-                *reinterpret_cast<const uint4*>(
-                    latent_bf16 + static_cast<std::size_t>(tok) * d_latent +
-                    (b0 << 5) + c8);
-          } else {
-            *reinterpret_cast<uint4*>(&sX[ti][c8]) = make_uint4(0, 0, 0, 0);
-          }
-        }
-      } else {
-        const int load_vecs = has_hi ? (32 * 32) : (16 * 32);
-        for (int idx = tid; idx < load_vecs; idx += 128) {
-          const int ti = idx >> 5;
-          const int c4 = (idx & 31) << 2;
-          const int tok = sTok[ti];
-          if (tok >= 0) {
-            const float4 xv = *reinterpret_cast<const float4*>(
-                latent_f32 + static_cast<std::size_t>(tok) * d_latent +
-                (b0 << 5) + c4);
-            sX[ti][c4 + 0] = static_cast<short>(F32ToBf16Rne(xv.x));
-            sX[ti][c4 + 1] = static_cast<short>(F32ToBf16Rne(xv.y));
-            sX[ti][c4 + 2] = static_cast<short>(F32ToBf16Rne(xv.z));
-            sX[ti][c4 + 3] = static_cast<short>(F32ToBf16Rne(xv.w));
-          } else {
-            sX[ti][c4 + 0] = 0;
-            sX[ti][c4 + 1] = 0;
-            sX[ti][c4 + 2] = 0;
-            sX[ti][c4 + 3] = 0;
-          }
-        }
-      }
-      __syncthreads();
-
-      // Software-pipeline: issue next b0+4 global load while WMMA runs!
-      const int nb = b0 + 4;
-      if (nb < n_blocks) {
-        rq0 = vr0 ? qs_exp[base_off0 + nb] : make_uint4(0, 0, 0, 0);
-        rs0 = vr0 ? sc_exp[base_off0 + nb] : 0;
-        rq1 = vr1 ? qs_exp[base_off1 + nb] : make_uint4(0, 0, 0, 0);
-        rs1 = vr1 ? sc_exp[base_off1 + nb] : 0;
-      }
-
-      const int w_lr = wave * 16 + l16;
-#pragma unroll
-      for (int sb = 0; sb < 4; ++sb) {
-        Bf16x16 w_lo, w_hi;
-        DecodeMxfp4ToBf16FragsSplit(sQs[w_lr][sb], sSc[w_lr][sb], e2m1_reg,
-                                    half, w_lo, w_hi);
-        const Bf16x16 x0_lo = LoadBf16x16FromLds(&sX[l16][sb * 32]);
-        const Bf16x16 x0_hi = LoadBf16x16FromLds(&sX[l16][sb * 32 + 16]);
-        acc0 = WmmaBf16(x0_lo, w_lo, acc0);
-        acc0 = WmmaBf16(x0_hi, w_hi, acc0);
-        if (has_hi) {
-          const Bf16x16 x1_lo = LoadBf16x16FromLds(&sX[16 + l16][sb * 32]);
-          const Bf16x16 x1_hi = LoadBf16x16FromLds(&sX[16 + l16][sb * 32 + 16]);
-          acc1 = WmmaBf16(x1_lo, w_lo, acc1);
-          acc1 = WmmaBf16(x1_hi, w_hi, acc1);
-        }
-      }
-      __syncthreads();
-    }
-
-    if (valid_row) {
-#pragma unroll
-      for (int r = 0; r < 8; ++r) {
-        const int ti0 = 2 * r + half;
-        if (ti0 < count) {
-          mid_out_bf16[static_cast<std::size_t>(sPair[ti0]) * n_ff_exp + row] =
-              F32ToBf16Rne(ClampedReluSqrDevice(acc0[r], clamp_limit));
-        }
-        if (has_hi) {
-          const int ti1 = 16 + ti0;
-          if (ti1 < count) {
-            mid_out_bf16[static_cast<std::size_t>(sPair[ti1]) * n_ff_exp + row] =
-                F32ToBf16Rne(ClampedReluSqrDevice(acc1[r], clamp_limit));
-          }
-        }
-      }
-    }
-    __syncthreads();
-  }
-}
-
-// Native RDNA 3.5 WMMA Grouped MXFP4 MoE Down (from BF16 mid_in) + atomicAdd weighted sum.
-// Features: half-wave split __shfl E2M1 decode (8x less VALU), software-pipelined
-// b0+4 weight prefetch, 128-bit BF16 mid_in loads (zero F32->BF16 conversion!), N_tile=32!
-// Grid: (ceil(d_latent / 64), n_experts), Block: 128 (4 waves).
-__launch_bounds__(128, 4) __global__
-    void Mxfp4MoeGroupedWmmaDownKernel(
-        const std::uint16_t* __restrict__ mid_in_bf16,
-        const std::uint8_t* __restrict__ qs_all,
-        const std::uint8_t* __restrict__ sc_all,
-        const std::int32_t* __restrict__ offsets,
-        const std::int32_t* __restrict__ sorted_pairs,
-        const float* __restrict__ topk_weights, float* __restrict__ latent_out,
-        int top_k, int d_latent, int n_ff_exp) {
-  const int expert = static_cast<int>(blockIdx.y);
-  const int start = offsets[expert];
-  const int end = offsets[expert + 1];
-  if (start >= end) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int wave = tid >> 5;
-  const int lane = tid & 31;
-  const int l16 = lane & 15;
-  const int half = lane >> 4;
-  const float e2m1_reg = InitE2M1Reg(lane);
-  const int blk_row0 = static_cast<int>(blockIdx.x) * 64;
-  const int row = blk_row0 + wave * 16 + l16;
-  const bool valid_row = (row < d_latent);
-  const int n_blocks = n_ff_exp >> 5;  // 128 (multiple of 4)
-  const std::size_t exp_base_blocks =
-      static_cast<std::size_t>(expert) * static_cast<std::size_t>(d_latent) *
-      static_cast<std::size_t>(n_blocks);
-  const uint4* qs_exp =
-      reinterpret_cast<const uint4*>(qs_all + exp_base_blocks * 16u);
-  const std::uint8_t* sc_exp = sc_all + exp_base_blocks;
-
-  __shared__ alignas(16) short sM[32][136];
-  __shared__ alignas(16) uint4 sQs[64][4];
-  __shared__ std::uint8_t sSc[64][4];
-  __shared__ int sPair[32];
-  __shared__ int sTok[32];
-  __shared__ float sWt[32];
-
-  const int bi = tid & 3;
-  const int r_lo = tid >> 2;
-  const int gr0 = blk_row0 + r_lo;
-  const int gr1 = blk_row0 + r_lo + 32;
-  const bool vr0 = (gr0 < d_latent);
-  const bool vr1 = (gr1 < d_latent);
-  const std::size_t base_off0 = static_cast<std::size_t>(gr0) * n_blocks + bi;
-  const std::size_t base_off1 = static_cast<std::size_t>(gr1) * n_blocks + bi;
-
-  for (int base = start; base < end; base += 32) {
-    const int count = min(32, end - base);
-    const bool has_hi = (count > 16);
-    if (tid < 32) {
-      if (tid < count) {
-        const int p = sorted_pairs[base + tid];
-        sPair[tid] = p;
-        sTok[tid] = p / top_k;
-        sWt[tid] = topk_weights[p];
-      } else {
-        sPair[tid] = -1;
-        sTok[tid] = -1;
-        sWt[tid] = 0.0f;
-      }
-    }
-    __syncthreads();
-
-    Floatx8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    Floatx8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-
-    // Prefetch b0 = 0 weight tile into registers.
-    uint4 rq0 = vr0 ? qs_exp[base_off0] : make_uint4(0, 0, 0, 0);
-    std::uint8_t rs0 = vr0 ? sc_exp[base_off0] : 0;
-    uint4 rq1 = vr1 ? qs_exp[base_off1] : make_uint4(0, 0, 0, 0);
-    std::uint8_t rs1 = vr1 ? sc_exp[base_off1] : 0;
-
-    for (int b0 = 0; b0 < n_blocks; b0 += 4) {
-      sQs[r_lo][bi] = rq0;
-      sSc[r_lo][bi] = rs0;
-      sQs[r_lo + 32][bi] = rq1;
-      sSc[r_lo + 32][bi] = rs1;
-
-      // Coalesced 128-bit BF16 loads (8 BF16s per thread, zero conversions!).
-      const int load_vecs = has_hi ? (32 * 16) : (16 * 16);
-      for (int idx = tid; idx < load_vecs; idx += 128) {
-        const int ti = idx >> 4;
-        const int c8 = (idx & 15) << 3;
-        const int p_id = sPair[ti];
-        if (p_id >= 0) {
-          *reinterpret_cast<uint4*>(&sM[ti][c8]) =
-              *reinterpret_cast<const uint4*>(
-                  mid_in_bf16 + static_cast<std::size_t>(p_id) * n_ff_exp +
-                  (b0 << 5) + c8);
-        } else {
-          *reinterpret_cast<uint4*>(&sM[ti][c8]) = make_uint4(0, 0, 0, 0);
-        }
-      }
-      __syncthreads();
-
-      // Software-pipeline: issue next b0+4 global load while WMMA runs!
-      const int nb = b0 + 4;
-      if (nb < n_blocks) {
-        rq0 = vr0 ? qs_exp[base_off0 + nb] : make_uint4(0, 0, 0, 0);
-        rs0 = vr0 ? sc_exp[base_off0 + nb] : 0;
-        rq1 = vr1 ? qs_exp[base_off1 + nb] : make_uint4(0, 0, 0, 0);
-        rs1 = vr1 ? sc_exp[base_off1 + nb] : 0;
-      }
-
-      const int w_lr = wave * 16 + l16;
-#pragma unroll
-      for (int sb = 0; sb < 4; ++sb) {
-        Bf16x16 w_lo, w_hi;
-        DecodeMxfp4ToBf16FragsSplit(sQs[w_lr][sb], sSc[w_lr][sb], e2m1_reg,
-                                    half, w_lo, w_hi);
-        const Bf16x16 x0_lo = LoadBf16x16FromLds(&sM[l16][sb * 32]);
-        const Bf16x16 x0_hi = LoadBf16x16FromLds(&sM[l16][sb * 32 + 16]);
-        acc0 = WmmaBf16(x0_lo, w_lo, acc0);
-        acc0 = WmmaBf16(x0_hi, w_hi, acc0);
-        if (has_hi) {
-          const Bf16x16 x1_lo = LoadBf16x16FromLds(&sM[16 + l16][sb * 32]);
-          const Bf16x16 x1_hi = LoadBf16x16FromLds(&sM[16 + l16][sb * 32 + 16]);
-          acc1 = WmmaBf16(x1_lo, w_lo, acc1);
-          acc1 = WmmaBf16(x1_hi, w_hi, acc1);
-        }
-      }
-      __syncthreads();
-    }
-
-    if (valid_row) {
-#pragma unroll
-      for (int r = 0; r < 8; ++r) {
-        const int ti0 = 2 * r + half;
-        if (ti0 < count) {
-          atomicAdd(
-              &latent_out[static_cast<std::size_t>(sTok[ti0]) * d_latent + row],
-              sWt[ti0] * acc0[r]);
-        }
-        if (has_hi) {
-          const int ti1 = 16 + ti0;
-          if (ti1 < count) {
-            atomicAdd(
-                &latent_out[static_cast<std::size_t>(sTok[ti1]) * d_latent + row],
-                sWt[ti1] * acc1[r]);
-          }
-        }
-      }
-    }
-    __syncthreads();
   }
 }
 
@@ -2414,29 +2816,6 @@ private:
 };
 
 // ---------------- Direct Q4_0 / Q8_0 -> RDNA 3.5 FP16 WMMA GEMM ----------------
-using F16x16 = __attribute__((ext_vector_type(16))) _Float16;
-
-__device__ __forceinline__ Floatx8 WmmaF16(F16x16 a, F16x16 b, Floatx8 c) {
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-     defined(__gfx1152__) || defined(__gfx1153__))
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#else
-  (void)a;
-  (void)b;
-  return c;
-#endif
-}
-
-__device__ __forceinline__ F16x16 LoadF16x16(const _Float16* ptr) {
-  F16x16 v;
-  const uint4 lo = *reinterpret_cast<const uint4*>(ptr);
-  const uint4 hi = *reinterpret_cast<const uint4*>(ptr + 8);
-  std::memcpy(&v, &lo, 16);
-  std::memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16);
-  return v;
-}
 
 __host__ __device__ __forceinline__ std::size_t X16At(std::uint32_t t,
                                                       std::uint32_t c,
@@ -3470,6 +3849,90 @@ bool LaunchMxfp4MoeSmallGrouped(const float* latent, Mxfp4SoA up_exps,
   }
 }
 
+bool LaunchMxfp4MoeQ8Small(const float* latent, Mxfp4SoA up_exps,
+                           Mxfp4SoA down_exps,
+                           const std::int32_t* topk_ids,
+                           const float* topk_weights, float* latent_out,
+                           const MoeGroupScratch& scratch, int n_tokens,
+                           int top_k, int d_latent, int n_ff_exp,
+                           float clamp_limit, hipStream_t stream) {
+  if (n_tokens <= 0) return true;
+  const int total_pairs = n_tokens * top_k;
+  if (n_tokens > 8 || total_pairs > kMaxSmallPairs || (d_latent & 31) != 0 ||
+      (n_ff_exp & 31) != 0 || scratch.latent_q8 == nullptr ||
+      scratch.latent_q8_d == nullptr || scratch.mid_q8_d == nullptr ||
+      scratch.mid_buf == nullptr || scratch.down_tmp == nullptr) {
+    return false;
+  }
+
+  const int q8_blks = (n_tokens * (d_latent >> 5) + 7) / 8;
+  hipLaunchKernelGGL(RoundF32ToQ8Kernel, dim3(q8_blks), dim3(256), 0, stream,
+                     latent, scratch.latent_q8, scratch.latent_q8_d, n_tokens,
+                     d_latent);
+  if (hipGetLastError() != hipSuccess) return false;
+
+  auto* mid_q8 = reinterpret_cast<std::int8_t*>(scratch.mid_buf);
+  const dim3 up_grid(n_ff_exp / 32, total_pairs);
+  const dim3 down_grid((d_latent + 3) / 4, total_pairs);
+
+  if (n_tokens == 1) {
+    hipLaunchKernelGGL(Mxfp4MoeQ8UpAct1Kernel, up_grid, dim3(256), 0, stream,
+                       scratch.latent_q8, scratch.latent_q8_d, up_exps.qs,
+                       up_exps.scales, topk_ids, mid_q8, scratch.mid_q8_d,
+                       d_latent, n_ff_exp, clamp_limit);
+    if (hipGetLastError() != hipSuccess) return false;
+    hipLaunchKernelGGL(Mxfp4MoeQ8Down1Kernel, down_grid, dim3(128), 0, stream,
+                       mid_q8, scratch.mid_q8_d, down_exps.qs, down_exps.scales,
+                       topk_ids, scratch.down_tmp, d_latent, n_ff_exp);
+    if (hipGetLastError() != hipSuccess) return false;
+  } else {
+    hipLaunchKernelGGL(MoeSmallBatchGroupByCountKernel, dim3(1), dim3(128), 0,
+                       stream, topk_ids, scratch.expert_counts,
+                       scratch.expert_offsets, scratch.sorted_pair_idx,
+                       total_pairs);
+    if (hipGetLastError() != hipSuccess) return false;
+
+    auto launch_up = [&](auto nt_tag, int lo, int hi) -> bool {
+      constexpr int kNT = decltype(nt_tag)::value;
+      hipLaunchKernelGGL((Mxfp4MoeQ8UpActBucketKernel<kNT>), up_grid, dim3(256),
+                         0, stream, scratch.latent_q8, scratch.latent_q8_d,
+                         up_exps.qs, up_exps.scales, scratch.expert_counts,
+                         scratch.expert_offsets, scratch.sorted_pair_idx,
+                         mid_q8, scratch.mid_q8_d, total_pairs, top_k, d_latent,
+                         n_ff_exp, clamp_limit, lo, hi);
+      return hipGetLastError() == hipSuccess;
+    };
+    auto launch_dn = [&](auto nt_tag, int lo, int hi) -> bool {
+      constexpr int kNT = decltype(nt_tag)::value;
+      hipLaunchKernelGGL((Mxfp4MoeQ8DownBucketKernel<kNT>), down_grid,
+                         dim3(128), 0, stream, mid_q8, scratch.mid_q8_d,
+                         down_exps.qs, down_exps.scales, scratch.expert_counts,
+                         scratch.expert_offsets, scratch.sorted_pair_idx,
+                         scratch.down_tmp, total_pairs, d_latent, n_ff_exp, lo,
+                         hi);
+      return hipGetLastError() == hipSuccess;
+    };
+
+    if (!launch_up(std::integral_constant<int, 1>{}, 0, 1) ||
+        !launch_up(std::integral_constant<int, 2>{}, 1, 2) ||
+        (n_tokens >= 3 && !launch_up(std::integral_constant<int, 4>{}, 2, 4)) ||
+        (n_tokens >= 5 && !launch_up(std::integral_constant<int, 8>{}, 4, 8))) {
+      return false;
+    }
+    if (!launch_dn(std::integral_constant<int, 1>{}, 0, 1) ||
+        !launch_dn(std::integral_constant<int, 2>{}, 1, 2) ||
+        (n_tokens >= 3 && !launch_dn(std::integral_constant<int, 4>{}, 2, 4)) ||
+        (n_tokens >= 5 && !launch_dn(std::integral_constant<int, 8>{}, 4, 8))) {
+      return false;
+    }
+  }
+
+  hipLaunchKernelGGL(MoeWeightedSumKernel, dim3((d_latent + 255) / 256, n_tokens),
+                     dim3(256), 0, stream, scratch.down_tmp, topk_weights,
+                     latent_out, n_tokens, top_k, d_latent);
+  return hipGetLastError() == hipSuccess;
+}
+
 bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
                            Mxfp4SoA down_exps, const std::int32_t* topk_ids,
                            const float* topk_weights, float* latent_out,
@@ -3502,26 +3965,25 @@ bool LaunchMxfp4MoeGrouped(const float* latent, Mxfp4SoA up_exps,
                      scratch.sorted_pair_idx, total_pairs, n_experts);
   if (hipGetLastError() != hipSuccess) return false;
 
-  if (IsRdna3Device() && (d_latent & 127) == 0 && (n_ff_exp & 127) == 0) {
-    if (scratch.latent_bf16 != nullptr) {
-      if (!LaunchF32ToBf16(latent, scratch.latent_bf16,
-                           static_cast<std::size_t>(n_tokens) * d_latent,
-                           stream)) {
-        return false;
-      }
+  if (IsRdna3Device() && (d_latent & 127) == 0 && (n_ff_exp & 127) == 0 &&
+      scratch.latent_bf16 != nullptr) {
+    if (!LaunchF32ToF16(latent, scratch.latent_bf16,
+                        static_cast<std::size_t>(n_tokens) * d_latent,
+                        stream)) {
+      return false;
     }
-    auto* mid_bf16 = reinterpret_cast<std::uint16_t*>(scratch.mid_buf);
+    auto* mid_f16 = reinterpret_cast<_Float16*>(scratch.mid_buf);
+    const auto* lat_f16 = reinterpret_cast<const _Float16*>(scratch.latent_bf16);
     const dim3 up_grid((n_ff_exp + 63) / 64, n_experts);
-    hipLaunchKernelGGL(Mxfp4MoeGroupedWmmaUpActKernel, up_grid, dim3(128), 0,
-                       stream, latent, scratch.latent_bf16, up_exps.qs,
-                       up_exps.scales, scratch.expert_offsets,
-                       scratch.sorted_pair_idx, mid_bf16, top_k, d_latent,
-                       n_ff_exp, clamp_limit);
+    hipLaunchKernelGGL(Mxfp4MoeGroupedWmmaUpActF16Kernel, up_grid, dim3(128), 0,
+                       stream, lat_f16, up_exps.qs, up_exps.scales,
+                       scratch.expert_offsets, scratch.sorted_pair_idx, mid_f16,
+                       top_k, d_latent, n_ff_exp, clamp_limit);
     if (hipGetLastError() != hipSuccess) return false;
 
     const dim3 down_grid((d_latent + 63) / 64, n_experts);
-    hipLaunchKernelGGL(Mxfp4MoeGroupedWmmaDownKernel, down_grid, dim3(128), 0,
-                       stream, mid_bf16, down_exps.qs, down_exps.scales,
+    hipLaunchKernelGGL(Mxfp4MoeGroupedWmmaDownF16Kernel, down_grid, dim3(128),
+                       0, stream, mid_f16, down_exps.qs, down_exps.scales,
                        scratch.expert_offsets, scratch.sorted_pair_idx,
                        topk_weights, latent_out, top_k, d_latent, n_ff_exp);
   } else {

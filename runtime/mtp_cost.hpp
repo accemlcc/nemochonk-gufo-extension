@@ -26,13 +26,13 @@ struct MtpCostState {
 inline MtpCostParams DefaultMtpCostParams(DenseQuantMode mode) noexcept {
   switch (mode) {
     case DenseQuantMode::kQ4:
-      return {0.215f, 0.066f, 1.3f};
+      return {0.180f, 0.067f, 1.3f};
     case DenseQuantMode::kQ8:
-      return {0.150f, 0.048f, 1.3f};
+      return {0.135f, 0.048f, 1.3f};
     case DenseQuantMode::kBf16:
-      return {0.095f, 0.032f, 1.3f};
+      return {0.088f, 0.032f, 1.3f};
   }
-  return {0.215f, 0.066f, 1.3f};
+  return {0.180f, 0.067f, 1.3f};
 }
 
 inline bool MtpCostKeep(const MtpCostParams& cfg, float conf,

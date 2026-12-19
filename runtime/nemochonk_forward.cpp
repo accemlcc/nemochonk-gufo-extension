@@ -244,6 +244,11 @@ std::unique_ptr<ForwardEngine> ForwardEngine::Create(
       !alloc_buf(&eng->moe_scratch_.down_tmp,
                  8 * cfg.n_expert_used * cfg.moe_latent_size) ||
       !alloc_buf(&eng->moe_scratch_.latent_bf16, N * cfg.moe_latent_size) ||
+      !alloc_buf(&eng->moe_scratch_.latent_q8, 8 * cfg.moe_latent_size) ||
+      !alloc_buf(&eng->moe_scratch_.latent_q8_d,
+                 8 * (cfg.moe_latent_size / 32)) ||
+      !alloc_buf(&eng->moe_scratch_.mid_q8_d,
+                 8 * cfg.n_expert_used * (n_ff_exp / 32)) ||
       !alloc_buf(&eng->d_mtp_concat_, N * 2 * cfg.d_model) ||
       !alloc_buf(&eng->d_mtp_x_, N * cfg.d_model) ||
       !alloc_buf(&eng->d_mtp_res_, N * cfg.d_model) ||
@@ -512,13 +517,23 @@ bool ForwardEngine::RunMoeBlock(const LayerWeights& L, const float* d_x_norm,
   {
     ScopedGpuTimer tm(prof_ ? &prof_->moe_mxfp4_ms : nullptr, stream_);
     if (n_tokens <= 8) {
-      if (!kernels::LaunchMxfp4MoeUpAct(d_moe_latent_, L.ffn_up_exps, d_moe_ids_,
-                                        moe_scratch_.mid_buf, n_tokens, K, Ldim,
-                                        FF, cfg.relu_clamp, stream_) ||
-          !kernels::LaunchMxfp4MoeDownAccum(moe_scratch_.mid_buf, L.ffn_down_exps,
-                                            d_moe_ids_, d_moe_wts_,
-                                            d_moe_lat_out_, n_tokens, K, Ldim, FF,
-                                            stream_)) {
+      if (kernels::IsRdna3DenseWmmaAvailable() && (Ldim & 31) == 0 &&
+          (FF & 31) == 0 && n_tokens * K <= 80) {
+        if (!kernels::LaunchMxfp4MoeQ8Small(
+                d_moe_latent_, L.ffn_up_exps, L.ffn_down_exps, d_moe_ids_,
+                d_moe_wts_, d_moe_lat_out_, moe_scratch_, n_tokens, K, Ldim, FF,
+                cfg.relu_clamp, stream_)) {
+          if (error) *error = "nemochonk: MXFP4 Q8 small-batch MoE failed";
+          return false;
+        }
+      } else if (!kernels::LaunchMxfp4MoeUpAct(
+                     d_moe_latent_, L.ffn_up_exps, d_moe_ids_,
+                     moe_scratch_.mid_buf, n_tokens, K, Ldim, FF,
+                     cfg.relu_clamp, stream_) ||
+                 !kernels::LaunchMxfp4MoeDownAccum(
+                     moe_scratch_.mid_buf, L.ffn_down_exps, d_moe_ids_,
+                     d_moe_wts_, d_moe_lat_out_, n_tokens, K, Ldim, FF,
+                     stream_)) {
         if (error) *error = "nemochonk: MXFP4 direct MoE failed";
         return false;
       }
